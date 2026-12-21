@@ -346,7 +346,18 @@ struct QuickActionStrip: View {
         }
         let changeDiff = st?.changeDiff
         let duplexRail = st?.duplexVoiceRail
+        let growthCard = st?.growthCard
+        let privacyDrawer = st?.privacyDrawer
+        let modelSwitcher = st?.modelSwitcher
+        let streamHealth = st?.streamHealth
+        let actionTimeline = st?.actionTimeline
+        let commitGate = st?.commitGate
+        let localVsCloud = st?.localVsCloud
         VStack(alignment: .leading, spacing: 8) {
+            if session.online, let cg = commitGate,
+               CommitGatePreviewArbiter.resolveExpiry(cg, nowMs: RemoteQuickSequencer.currentEpochMs()).status == "pending" {
+                CommitGatePreviewCardView(session: session, gate: cg)
+            }
             if session.online, let autopsy = st?.failureAutopsy {
                 FailureAutopsyCardView(session: session, card: autopsy)
             }
@@ -356,9 +367,93 @@ struct QuickActionStrip: View {
             if session.online, let digest = activeDigest, !digest.mutedByShield {
                 GoalDigestCardView(session: session, digest: digest, inline: true)
             }
-            if session.online && (working || paused || canUndo || hasGoal || savingsPill != nil || focusShieldBadge != nil || voiceLive != nil || localSpeed != nil || gameShieldActive || changeDiff != nil) {
+            if session.online && (working || paused || canUndo || hasGoal || savingsPill != nil || focusShieldBadge != nil || voiceLive != nil || localSpeed != nil || gameShieldActive || changeDiff != nil || growthCard != nil || privacyDrawer != nil || modelSwitcher != nil || streamHealth != nil || actionTimeline != nil || commitGate != nil || localVsCloud != nil) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
+                        if let cmp = localVsCloud {
+                            let cTint: Color = cmp.palette == "pilotViolet" ? Ink.lilac : Ink.sky
+                            Button {
+                                session.hubSheet = true
+                            } label: {
+                                Label(cmp.compactBadge, systemImage: cmp.localFirstEnabled ? "bolt.shield.fill" : "cloud.fill")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12).frame(minHeight: 34)
+                                    .foregroundStyle(cTint)
+                                    .background(cTint.opacity(0.16), in: Capsule())
+                            }
+                            .accessibilityIdentifier("pilot.quick.localvscloud")
+                        }
+                        if let tl = actionTimeline {
+                            let tTint: Color = tl.palette == "pilotRose" ? Ink.petal : (tl.palette == "pilotViolet" ? Ink.lilac : Ink.sky)
+                            Button {
+                                session.hubSheet = true
+                            } label: {
+                                Label(tl.compactBadge, systemImage: tl.blockedStepID != nil ? "exclamationmark.triangle.fill" : "list.bullet.indent")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12).frame(minHeight: 34)
+                                    .foregroundStyle(tTint)
+                                    .background(tTint.opacity(0.16), in: Capsule())
+                            }
+                            .accessibilityIdentifier("pilot.quick.timeline")
+                        }
+                        if let sh = streamHealth {
+                            let shTint: Color = sh.palette == "pilotRose" ? Ink.petal : (sh.palette == "pilotViolet" ? Ink.lilac : Ink.sky)
+                            Button {
+                                session.hubSheet = true
+                            } label: {
+                                Label(sh.compactBadge, systemImage: sh.streamPaused ? "pause.rectangle.fill" : "waveform.path.ecg")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12).frame(minHeight: 34)
+                                    .foregroundStyle(shTint)
+                                    .background(shTint.opacity(0.16), in: Capsule())
+                            }
+                            .accessibilityIdentifier("pilot.quick.streamhealth")
+                        }
+                        if let sw = modelSwitcher {
+                            let mTint: Color = sw.palette == "pilotRose" ? Ink.petal : (sw.palette == "pilotViolet" ? Ink.lilac : Ink.sky)
+                            Button {
+                                session.hubSheet = true
+                            } label: {
+                                Label(sw.compactBadge, systemImage: sw.isLocalActive ? "cpu" : "cloud")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12).frame(minHeight: 34)
+                                    .foregroundStyle(mTint)
+                                    .background(mTint.opacity(0.16), in: Capsule())
+                            }
+                            .accessibilityIdentifier("pilot.quick.modelswitcher")
+                        }
+                        if let priv = privacyDrawer {
+                            let pTint: Color = priv.palette == "pilotRose" ? Ink.petal : (priv.palette == "pilotViolet" ? Ink.lilac : Ink.sky)
+                            Button {
+                                session.hubSheet = true
+                            } label: {
+                                Label(priv.compactBadge, systemImage: priv.sensitiveActive ? "eye.slash.fill" : "shield.lefthalf.filled")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12).frame(minHeight: 34)
+                                    .foregroundStyle(pTint)
+                                    .background(pTint.opacity(0.16), in: Capsule())
+                            }
+                            .accessibilityIdentifier("pilot.quick.privacy")
+                        }
+                        if let growth = growthCard {
+                            let gTint: Color = growth.palette == "pilotViolet" ? Ink.lilac : Ink.sky
+                            Button {
+                                session.hubSheet = true
+                            } label: {
+                                Label(growth.compactBadge, systemImage: "chart.bar.fill")
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12).frame(minHeight: 34)
+                                    .foregroundStyle(gTint)
+                                    .background(gTint.opacity(0.16), in: Capsule())
+                            }
+                            .accessibilityIdentifier("pilot.quick.growth")
+                        }
                         if let diff = changeDiff {
                             let dTint: Color = diff.canUndoAll ? Ink.sky : Ink.lilac
                             Button {
@@ -546,6 +641,9 @@ struct PilotStatusContent: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if let cg = session.status?.commitGate {
+                    CommitGatePreviewCardView(session: session, gate: cg)
+                }
                 if let autopsy = session.status?.failureAutopsy {
                     FailureAutopsyCardView(session: session, card: autopsy)
                 }
@@ -566,11 +664,16 @@ struct PilotStatusContent: View {
                     )
                 }
                 goalSection
+                actionTimelineSection
                 whatChangedSection
                 continuitySection
                 recipesSection
                 handoffSection
+                streamHealthSection
+                modelSwitcherSection
                 localAISection
+                localVsCloudSection
+                visualGrowthSection
                 privacySection
                 fleetSection
                 recentGoalsSection
@@ -688,6 +791,91 @@ struct PilotStatusContent: View {
         }
         .padding(14)
         .background(Ink.raised, in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    @ViewBuilder
+    private var actionTimelineSection: some View {
+        if let tl = session.status?.actionTimeline, !tl.steps.isEmpty {
+            let accent: Color = tl.palette == "pilotRose" ? Ink.petal : (tl.palette == "pilotViolet" ? Ink.lilac : Ink.sky)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Label("Live Steps", systemImage: "list.bullet.indent")
+                        .font(.headline)
+                        .foregroundStyle(accent)
+                    Spacer()
+                    Text("\(tl.doneCount)/\(tl.steps.count) done")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .foregroundStyle(accent)
+                        .background(accent.opacity(0.16), in: Capsule())
+                        .accessibilityIdentifier("pilot.timeline.badge")
+                }
+                ForEach(tl.steps) { step in
+                    let sTint: Color = step.palette == "pilotRose" ? Ink.petal : (step.palette == "pilotViolet" ? Ink.lilac : Ink.sky)
+                    let icon = step.status == "done" ? "checkmark.circle.fill"
+                        : (step.status == "blocked" ? "xmark.octagon.fill"
+                           : (step.status == "skipped" ? "forward.fill" : "clock.fill"))
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: icon)
+                                .font(.caption)
+                                .foregroundStyle(sTint)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(step.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color.white)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if !step.causeLine.isEmpty {
+                                    Text(step.causeLine)
+                                        .font(.caption2)
+                                        .foregroundStyle(step.status == "blocked" ? Ink.petal : Ink.muted)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                        }
+                        if step.status == "blocked" && session.online {
+                            HStack(spacing: 8) {
+                                if step.canSafeRetry {
+                                    Button {
+                                        session.retryBlockedStep(step)
+                                    } label: {
+                                        Label("Retry", systemImage: "arrow.clockwise")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 10).frame(minHeight: 28)
+                                            .foregroundStyle(Ink.paper)
+                                            .background(Ink.sky, in: Capsule())
+                                    }
+                                    .accessibilityIdentifier("pilot.timeline.retry.\(step.stepID)")
+                                } else {
+                                    Text("Permanent step: confirm on Mac")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(Ink.petal)
+                                }
+                                Button {
+                                    session.skipBlockedStep(step.stepID)
+                                } label: {
+                                    Label("Skip", systemImage: "forward.fill")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 10).frame(minHeight: 28)
+                                        .foregroundStyle(Ink.lilac)
+                                        .background(Ink.lilac.opacity(0.16), in: Capsule())
+                                }
+                                .accessibilityIdentifier("pilot.timeline.skip.\(step.stepID)")
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(Ink.paper.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(sTint.opacity(0.35), lineWidth: 1))
+                }
+            }
+            .padding(14)
+            .background(Ink.raised, in: RoundedRectangle(cornerRadius: 18))
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(accent.opacity(0.45), lineWidth: 1))
+            .accessibilityIdentifier("pilot.timeline.card")
+        }
     }
 
     @ViewBuilder
@@ -995,6 +1183,162 @@ struct PilotStatusContent: View {
     }
 
     @ViewBuilder
+    private var streamHealthSection: some View {
+        let kvFallback = session.status?.privacyDrawer?.kvEpoch ?? 1
+        let sh = session.status?.streamHealth
+            ?? StreamHealthStripArbiter.applyQuality("auto", to: nil, kvEpochFallback: kvFallback)
+        let accent: Color = sh.palette == "pilotRose" ? Ink.petal : (sh.palette == "pilotViolet" ? Ink.lilac : Ink.sky)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Live Stream Health", systemImage: sh.streamPaused ? "pause.rectangle.fill" : "waveform.path.ecg")
+                    .font(.headline)
+                    .foregroundStyle(accent)
+                Spacer()
+                Text("KV e\(sh.kvEpoch) | \(sh.sessionHealth.capitalized)")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .foregroundStyle(accent)
+                    .background(accent.opacity(0.16), in: Capsule())
+                    .accessibilityIdentifier("pilot.streamhealth.badge")
+            }
+            Text(sh.healthLine)
+                .font(.caption)
+                .foregroundStyle(Ink.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                growthMetricTile(title: "Data saved", value: "\(sh.deltaSavedPct)%", tint: Ink.sky)
+                growthMetricTile(title: "Round trip", value: sh.rttMs > 0 ? "\(sh.rttMs) ms" : "--", tint: sh.rttMs >= 600 ? Ink.petal : Ink.lilac)
+                growthMetricTile(title: "Mode", value: sh.streamPaused ? "Paused" : sh.qualityDisplay, tint: accent)
+            }
+            HStack(spacing: 8) {
+                ForEach(["auto", "saver", "crisp"], id: \.self) { tier in
+                    let selected = !sh.streamPaused && sh.qualityTier == tier
+                    let label = tier == "saver" ? "Saver" : (tier == "crisp" ? "Crisp" : "Auto")
+                    let tTint: Color = tier == "saver" ? Ink.lilac : Ink.sky
+                    Button {
+                        if session.online {
+                            session.setStreamQuality(tier)
+                        }
+                    } label: {
+                        Text(label)
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 32)
+                            .foregroundStyle(selected ? Ink.paper : tTint)
+                            .background(selected ? tTint : tTint.opacity(0.14), in: Capsule())
+                    }
+                    .accessibilityIdentifier("pilot.streamhealth.quality.\(tier)")
+                }
+            }
+            if session.online {
+                Button {
+                    session.toggleScreenStreamPaused(!sh.streamPaused)
+                } label: {
+                    Label(sh.streamPaused ? "Resume Screen" : "Pause Screen", systemImage: sh.streamPaused ? "play.fill" : "pause.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(minHeight: 34)
+                        .foregroundStyle(sh.streamPaused ? Ink.paper : Ink.petal)
+                        .background(sh.streamPaused ? Ink.sky : Ink.petal.opacity(0.16), in: Capsule())
+                }
+                .accessibilityIdentifier("pilot.streamhealth.pause")
+            }
+        }
+        .padding(14)
+        .background(Ink.raised, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(accent.opacity(0.42), lineWidth: 1))
+        .accessibilityIdentifier("pilot.streamhealth.card")
+    }
+
+    @ViewBuilder
+    private var modelSwitcherSection: some View {
+        let sw = session.status?.modelSwitcher
+            ?? ModelEffortSwitcherBroker.synthesize(
+                localModels: session.status?.localModels,
+                speedometer: session.status?.localSpeedometer,
+                catalogModels: session.status?.models,
+                activeModel: session.status?.model,
+                existing: nil
+            )
+            ?? RemoteModelEffortSwitcher(
+                activeRouteID: "auto_smart",
+                activeLabel: "Auto Smart",
+                isLocalActive: true,
+                isAutoActive: true,
+                effortTier: "balanced",
+                tokensPerSec: session.status?.localSpeedometer?.tokensPerSec ?? 0.0,
+                options: ModelEffortSwitcherBroker.defaultOptions(localTps: session.status?.localSpeedometer?.tokensPerSec ?? 0.0),
+                palette: "pilotSky"
+            )
+        let accent: Color = sw.palette == "pilotRose" ? Ink.petal : (sw.palette == "pilotViolet" ? Ink.lilac : Ink.sky)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Model & Effort", systemImage: sw.isLocalActive ? "cpu" : "cloud")
+                    .font(.headline)
+                    .foregroundStyle(accent)
+                Spacer()
+                let tpsTag = sw.tokensPerSec > 0 ? " | \(Int(sw.tokensPerSec.rounded())) tok/s" : ""
+                Text("\(sw.scopeTag)\(tpsTag)")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .padding(.horizontal, 9).padding(.vertical, 4)
+                    .foregroundStyle(accent)
+                    .background(accent.opacity(0.16), in: Capsule())
+                    .accessibilityIdentifier("pilot.modelswitcher.scope")
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(sw.options) { opt in
+                        let selected = opt.id == sw.activeRouteID
+                        let optTint: Color = opt.isLocal || opt.isAuto ? Ink.sky : Ink.lilac
+                        Button {
+                            if session.online {
+                                session.selectModelRoute(opt.id)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(opt.label)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                Text(opt.scopeTag)
+                                    .font(.caption2.weight(.medium))
+                                    .opacity(0.85)
+                            }
+                            .padding(.horizontal, 11).frame(minHeight: 32)
+                            .foregroundStyle(selected ? Ink.paper : optTint)
+                            .background(selected ? optTint : optTint.opacity(0.14), in: Capsule())
+                        }
+                        .accessibilityIdentifier("pilot.modelswitcher.route.\(opt.id)")
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                ForEach(["fast", "balanced", "deep"], id: \.self) { tier in
+                    let active = sw.effortTier == tier
+                    let label = tier == "fast" ? "Fast" : (tier == "deep" ? "Deep" : "Balanced")
+                    let tierTint: Color = tier == "deep" ? Ink.lilac : Ink.sky
+                    Button {
+                        if session.online {
+                            session.setEffortTier(tier)
+                        }
+                    } label: {
+                        Text(label)
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(minHeight: 32)
+                            .foregroundStyle(active ? Ink.paper : tierTint)
+                            .background(active ? tierTint : tierTint.opacity(0.14), in: Capsule())
+                    }
+                    .accessibilityIdentifier("pilot.modelswitcher.effort.\(tier)")
+                }
+            }
+        }
+        .padding(14)
+        .background(Ink.raised, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(accent.opacity(0.42), lineWidth: 1))
+        .accessibilityIdentifier("pilot.modelswitcher.card")
+    }
+
+    @ViewBuilder
     private var localAISection: some View {
         let st = session.status
         let cards = st?.localModels ?? []
@@ -1198,17 +1542,204 @@ struct PilotStatusContent: View {
         return "\(count)"
     }
 
+    /// Visual Progress & Speedometer Growth Card (`UF-32`) using pure SwiftUI geometry bars & sparklines.
+    @ViewBuilder
+    private var localVsCloudSection: some View {
+        if let cmp = session.status?.localVsCloud {
+            let accent: Color = cmp.palette == "pilotViolet" ? Ink.lilac : Ink.sky
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Label("Local vs Cloud", systemImage: "gauge.with.dots.needle.67percent")
+                        .font(.headline)
+                        .foregroundStyle(accent)
+                    Spacer()
+                    Text("\(cmp.zeroTokenReplays) free replays")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 9).padding(.vertical, 4)
+                        .foregroundStyle(Ink.sky)
+                        .background(Ink.sky.opacity(0.16), in: Capsule())
+                        .accessibilityIdentifier("pilot.localvscloud.replays")
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(cmp.localLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Ink.sky)
+                            Spacer()
+                            Text("\(cmp.localMs) ms | 0 cloud tok | $0")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Ink.sky)
+                        }
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Ink.paper.opacity(0.75))
+                                Capsule()
+                                    .fill(Ink.sky)
+                                    .frame(width: max(12, geo.size.width * CGFloat(cmp.localBarFraction)))
+                            }
+                        }
+                        .frame(height: 8)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(cmp.cloudLabel)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Ink.lilac)
+                            Spacer()
+                            Text("\(cmp.cloudMs) ms | \(cmp.cloudTokens) tok")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(Ink.lilac)
+                        }
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Ink.paper.opacity(0.75))
+                                Capsule()
+                                    .fill(Ink.lilac)
+                                    .frame(width: max(12, geo.size.width * CGFloat(cmp.cloudBarFraction)))
+                            }
+                        }
+                        .frame(height: 8)
+                    }
+                }
+                .padding(10)
+                .background(Ink.paper.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+
+                Text(cmp.summaryLine)
+                    .font(.caption2)
+                    .foregroundStyle(Ink.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("pilot.localvscloud.summary")
+
+                if session.online {
+                    Button {
+                        session.toggleLocalFirstMode(!cmp.localFirstEnabled)
+                    } label: {
+                        Label(
+                            cmp.localFirstEnabled ? "Local First: On ($0)" : "Turn On Local First",
+                            systemImage: cmp.localFirstEnabled ? "checkmark.circle.fill" : "bolt.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .foregroundStyle(cmp.localFirstEnabled ? Ink.paper : Ink.sky)
+                        .background(
+                            cmp.localFirstEnabled ? Ink.sky : Ink.sky.opacity(0.18),
+                            in: Capsule()
+                        )
+                    }
+                    .accessibilityIdentifier("pilot.localvscloud.toggle")
+                }
+            }
+            .padding(14)
+            .background(Ink.raised, in: RoundedRectangle(cornerRadius: 18))
+            .accessibilityIdentifier("pilot.localvscloud.card")
+        }
+    }
+
+    @ViewBuilder
+    private var visualGrowthSection: some View {
+        if let card = session.status?.growthCard {
+            let accent: Color = card.palette == "pilotViolet" ? Ink.lilac : Ink.sky
+            let bars = card.sparklineNormalized
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Label(card.headline, systemImage: "chart.bar.xaxis")
+                        .font(.headline)
+                        .foregroundStyle(accent)
+                    Spacer(minLength: 4)
+                    Text(card.modelLabel)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .foregroundStyle(accent)
+                        .background(accent.opacity(0.16), in: Capsule())
+                        .lineLimit(1)
+                }
+                HStack(spacing: 8) {
+                    growthMetricTile(title: "Speedup", value: String(format: "%.1fx", card.speedupX), tint: Ink.sky)
+                    growthMetricTile(title: "Saved", value: "\(card.tokenSavingsPct)%", tint: Ink.lilac)
+                    growthMetricTile(title: "0-tok", value: "\(card.zeroTokenReplays)", tint: Ink.sky)
+                    growthMetricTile(title: "Local", value: "\(Int(card.localTokPerSec.rounded())) t/s", tint: accent)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Token savings")
+                            .font(.caption2)
+                            .foregroundStyle(Ink.muted)
+                        Spacer()
+                        Text("\(card.tokenSavingsPct)% free/local")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(Ink.sky)
+                    }
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Ink.line)
+                            Capsule()
+                                .fill(LinearGradient(colors: [Ink.sky, Ink.lilac], startPoint: .leading, endPoint: .trailing))
+                                .frame(width: max(8, geo.size.width * CGFloat(card.tokenSavingsPct) / 100.0))
+                        }
+                    }
+                    .frame(height: 8)
+                }
+                if !bars.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Holo4 speed trend (tok/s)")
+                            .font(.caption2)
+                            .foregroundStyle(Ink.muted)
+                        HStack(alignment: .bottom, spacing: 4) {
+                            ForEach(Array(bars.enumerated()), id: \.offset) { idx, norm in
+                                Capsule()
+                                    .fill(idx == bars.count - 1 ? Ink.sky : Ink.lilac.opacity(0.75))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: max(6, CGFloat(norm) * 34.0))
+                            }
+                        }
+                        .frame(height: 36, alignment: .bottom)
+                        .padding(.horizontal, 6).padding(.vertical, 4)
+                        .background(Ink.paper.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+            .padding(14)
+            .background(Ink.raised, in: RoundedRectangle(cornerRadius: 18))
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(accent.opacity(0.45), lineWidth: 1))
+            .accessibilityIdentifier("pilot.growth.card")
+        }
+    }
+
+    private func growthMetricTile(title: String, value: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(Ink.muted)
+                .lineLimit(1)
+            Text(value)
+                .font(.caption.monospacedDigit().weight(.bold))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(Ink.paper.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
+    }
+
     @ViewBuilder
     private var privacySection: some View {
-        let redactions = session.status?.privacyRedactions ?? 0
-        let zeroRetention = session.status?.privacyZeroRetention ?? false
+        let drawer = session.status?.privacyDrawer
+        let redactions = max(session.status?.privacyRedactions ?? 0, drawer?.redactionsTotal ?? 0)
+        let zeroRetention = drawer?.zeroRetention ?? (session.status?.privacyZeroRetention ?? false)
+        let sensitiveActive = drawer?.sensitiveActive ?? false
+        let kvEpoch = drawer?.kvEpoch ?? 1
+        let entriesWiped = drawer?.entriesWiped ?? 0
         let shield = session.status?.quietFocusShield
         let shieldActive = shield?.isShielded == true
-        VStack(alignment: .leading, spacing: 8) {
+        let accent: Color = sensitiveActive ? Ink.petal : (zeroRetention || shieldActive ? Ink.lilac : Ink.sky)
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("Privacy Shield", systemImage: "shield.lefthalf.filled")
+                Label("Privacy Shield", systemImage: sensitiveActive ? "eye.slash.fill" : "shield.lefthalf.filled")
                     .font(.headline)
-                    .foregroundStyle(Ink.lilac)
+                    .foregroundStyle(accent)
                 Spacer()
                 if let shield, shieldActive {
                     Text(shield.compactBadge)
@@ -1218,11 +1749,12 @@ struct PilotStatusContent: View {
                         .background(Ink.lilac.opacity(0.20), in: Capsule())
                         .accessibilityIdentifier("pilot.focusshield.badge")
                 } else {
-                    Text(zeroRetention ? "Zero Retention" : "Active")
-                        .font(.caption2.weight(.semibold))
+                    Text(sensitiveActive ? "Private Blank" : (zeroRetention ? "Zero-Ret | KV e\(kvEpoch)" : "Shield | KV e\(kvEpoch)"))
+                        .font(.caption2.monospacedDigit().weight(.semibold))
                         .padding(.horizontal, 9).padding(.vertical, 4)
-                        .foregroundStyle(Ink.sky)
-                        .background(Ink.sky.opacity(0.16), in: Capsule())
+                        .foregroundStyle(accent)
+                        .background(accent.opacity(0.16), in: Capsule())
+                        .accessibilityIdentifier("pilot.privacy.badge")
                 }
             }
             if let shield, shieldActive {
@@ -1240,9 +1772,42 @@ struct PilotStatusContent: View {
                 .font(.caption)
                 .foregroundStyle(Ink.muted)
                 .fixedSize(horizontal: false, vertical: true)
+            if entriesWiped > 0 || (drawer?.lastWipeSummary.isEmpty == false) {
+                Text(drawer?.lastWipeSummary.isEmpty == false
+                     ? (drawer?.lastWipeSummary ?? "")
+                     : "Cleared \(entriesWiped) cached entries (KV epoch \(kvEpoch)).")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Ink.lilac)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if session.online {
+                HStack(spacing: 8) {
+                    Button {
+                        session.wipePrivacySession()
+                    } label: {
+                        Label("Wipe Session", systemImage: "trash.slash.fill")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12).frame(minHeight: 34)
+                            .foregroundStyle(Ink.paper)
+                            .background(Ink.petal, in: Capsule())
+                    }
+                    .accessibilityIdentifier("pilot.privacy.wipe")
+                    Button {
+                        session.toggleZeroRetention(!zeroRetention)
+                    } label: {
+                        Label(zeroRetention ? "Zero-Retention: On" : "Zero-Retention: Off", systemImage: zeroRetention ? "lock.fill" : "lock.open")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12).frame(minHeight: 34)
+                            .foregroundStyle(zeroRetention ? Ink.paper : Ink.sky)
+                            .background(zeroRetention ? Ink.lilac : Ink.sky.opacity(0.16), in: Capsule())
+                    }
+                    .accessibilityIdentifier("pilot.privacy.zeroretention")
+                }
+            }
         }
         .padding(14)
         .background(Ink.raised, in: RoundedRectangle(cornerRadius: 18))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(accent.opacity(0.4), lineWidth: 1))
         .accessibilityIdentifier("pilot.privacy.card")
     }
 
@@ -1445,6 +2010,180 @@ struct PilotStatusContent: View {
             }
             .padding(14)
             .background(Ink.raised, in: RoundedRectangle(cornerRadius: 18))
+        }
+    }
+}
+
+/// Plain-English Commit-Gate Preview Card (`UF-37`):
+/// shows scrubbed WHO/WHERE, 1-line 5th-grade WHAT summary, `Can't undo` badge (`Ink.petal`),
+/// live countdown with fail-closed auto-expire to `denied`, explicit `Hold to Confirm`
+/// (measured press-and-hold >= `requiredHoldMs`, zero accidental single-tap auto-approve),
+/// and 1-tap `Cancel`. Strict Pip trans palette, zero modal alerts.
+struct CommitGatePreviewCardView: View {
+    @ObservedObject var session: RemoteSession
+    let gate: RemoteCommitGatePreview
+
+    @State private var holdStart: Date? = nil
+    @State private var approvedGateID: String? = nil
+    @State private var shortTapHint = false
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 0.05)) { context in
+            let nowMs = UInt64(max(0, context.date.timeIntervalSince1970 * 1000.0))
+            let resolved = CommitGatePreviewArbiter.resolveExpiry(gate, nowMs: nowMs)
+            let pending = resolved.isPending(nowMs: nowMs)
+            let remSec = resolved.remainingSeconds(nowMs: nowMs)
+            let elapsedMs: Int = {
+                guard pending, let start = holdStart else { return 0 }
+                return max(0, Int(context.date.timeIntervalSince(start) * 1000.0))
+            }()
+            let progress = min(1.0, Double(elapsedMs) / Double(max(gate.requiredHoldMs, CommitGatePreviewArbiter.minHoldMs)))
+            let accent: Color = pending ? Ink.petal : (resolved.status == "approved" ? Ink.sky : Ink.lilac)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Label(pending ? "Check before Pilot acts" : resolved.compactBadge,
+                          systemImage: pending ? "hand.raised.fill" : (resolved.status == "approved" ? "checkmark.shield.fill" : "xmark.shield.fill"))
+                        .font(.headline)
+                        .foregroundStyle(accent)
+                    Spacer()
+                    if resolved.cannotUndo {
+                        Text("Can't undo")
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 9).padding(.vertical, 4)
+                            .foregroundStyle(Ink.paper)
+                            .background(Ink.petal, in: Capsule())
+                            .accessibilityIdentifier("pilot.commitgate.cantundo")
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("WHERE")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Ink.lilac)
+                            .frame(width: 50, alignment: .leading)
+                        Text(resolved.whoWhere)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("pilot.commitgate.who")
+                    }
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("WHAT")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Ink.sky)
+                            .frame(width: 50, alignment: .leading)
+                        Text(resolved.whatSummary)
+                            .font(.caption)
+                            .foregroundStyle(Color.white)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("pilot.commitgate.what")
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Ink.paper.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
+
+                if pending && session.online {
+                    HStack(spacing: 8) {
+                        Text("Auto-cancels in \(remSec)s")
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(Ink.lilac)
+                            .accessibilityIdentifier("pilot.commitgate.countdown")
+                        Spacer()
+                        if shortTapHint {
+                            Text("Keep holding to confirm")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Ink.petal)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Ink.sky.opacity(0.20))
+                            GeometryReader { geo in
+                                Capsule()
+                                    .fill(Ink.sky)
+                                    .frame(width: geo.size.width * CGFloat(progress))
+                            }
+                            HStack(spacing: 6) {
+                                Image(systemName: "hand.tap.fill")
+                                Text(holdStart == nil ? "Hold to Confirm \(resolved.actionWord)" : "Keep holding...")
+                            }
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(progress > 0.45 ? Ink.paper : Ink.sky)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                        .frame(height: 40)
+                        .contentShape(Capsule())
+                        .gesture(
+                            DragGesture(minimumDistance: 0)
+                                .onChanged { _ in
+                                    guard pending, approvedGateID != resolved.gateID else { return }
+                                    if holdStart == nil {
+                                        holdStart = Date()
+                                        shortTapHint = false
+                                    }
+                                    let heldNow = Int(Date().timeIntervalSince(holdStart ?? Date()) * 1000.0)
+                                    if heldNow >= resolved.requiredHoldMs {
+                                        approvedGateID = resolved.gateID
+                                        holdStart = nil
+                                        session.approveCommitGate(gateID: resolved.gateID, heldMs: heldNow)
+                                    }
+                                }
+                                .onEnded { _ in
+                                    if let start = holdStart {
+                                        let heldMs = Int(Date().timeIntervalSince(start) * 1000.0)
+                                        holdStart = nil
+                                        if heldMs >= resolved.requiredHoldMs && pending && approvedGateID != resolved.gateID {
+                                            approvedGateID = resolved.gateID
+                                            session.approveCommitGate(gateID: resolved.gateID, heldMs: heldMs)
+                                        } else {
+                                            shortTapHint = true
+                                        }
+                                    }
+                                }
+                        )
+                        .onChange(of: elapsedMs) { _, currentMs in
+                            guard pending, holdStart != nil, approvedGateID != resolved.gateID else { return }
+                            if currentMs >= resolved.requiredHoldMs {
+                                approvedGateID = resolved.gateID
+                                holdStart = nil
+                                session.approveCommitGate(gateID: resolved.gateID, heldMs: currentMs)
+                            }
+                        }
+                        .accessibilityIdentifier("pilot.commitgate.holdconfirm")
+
+                        Button {
+                            holdStart = nil
+                            session.denyCommitGate(gateID: resolved.gateID)
+                        } label: {
+                            Label("Cancel", systemImage: "xmark")
+                                .font(.caption.weight(.bold))
+                                .padding(.horizontal, 14).frame(height: 40)
+                                .foregroundStyle(Ink.paper)
+                                .background(Ink.petal, in: Capsule())
+                        }
+                        .accessibilityIdentifier("pilot.commitgate.cancel")
+                    }
+                } else {
+                    Text(resolved.status == "approved"
+                         ? "Confirmed. Pilot can continue."
+                         : "Canceled safely. Nothing permanent ran.")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(resolved.status == "approved" ? Ink.sky : Ink.lilac)
+                        .accessibilityIdentifier("pilot.commitgate.status")
+                }
+            }
+            .padding(14)
+            .background(Ink.raised, in: RoundedRectangle(cornerRadius: 18))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18)
+                    .strokeBorder(accent.opacity(pending ? 0.55 : 0.25), lineWidth: 1)
+            )
+            .accessibilityIdentifier("pilot.commitgate.card")
         }
     }
 }

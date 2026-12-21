@@ -245,6 +245,17 @@ final class RemoteQuickSequencer: @unchecked Sendable {
         case undoAllChanges
         case bargeIn
         case holdCommit
+        case privacyWipe
+        case toggleZeroRetention(enabled: Bool)
+        case selectModelRoute(String)
+        case setEffortTier(String)
+        case setStreamQuality(String)
+        case pauseScreenStream(paused: Bool)
+        case retryLastStep(stepID: String)
+        case skipBlockedStep(stepID: String)
+        case approveCommitGate(gateID: String, holdMs: Int)
+        case denyCommitGate(gateID: String)
+        case setLocalFirstMode(enabled: Bool)
     }
 
     static let maxSteerChars = 160
@@ -293,6 +304,44 @@ final class RemoteQuickSequencer: @unchecked Sendable {
                 || scalar == "-" || scalar == "_" || scalar == "."
         }
         return valid ? trimmed : nil
+    }
+
+    /// Validates a universal model route ID (`auto_smart`, `local_holo4`, or Hub-advertised route ID).
+    static func sanitizeModelRouteID(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= maxLocalKeyChars, !trimmed.contains("..") else { return nil }
+        if DuoHandoffBroker.looksLikeRawSecret(trimmed) { return nil }
+        let valid = trimmed.unicodeScalars.allSatisfy { scalar in
+            scalar.isASCII && (
+                (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || (scalar.value >= 0x41 && scalar.value <= 0x5a)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7a)
+                || scalar == "-" || scalar == "_" || scalar == "." || scalar == ":" || scalar == "/"
+            )
+        }
+        return valid ? trimmed : nil
+    }
+
+    /// Validates effort tier strictly (`fast`, `balanced`, `deep`).
+    static func sanitizeEffortTier(_ raw: String) -> String? {
+        let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch norm {
+        case "fast", "balanced", "deep":
+            return norm
+        default:
+            return nil
+        }
+    }
+
+    /// Validates stream quality tier strictly (`auto`, `saver`, `crisp`).
+    static func sanitizeStreamQuality(_ raw: String) -> String? {
+        let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch norm {
+        case "auto", "saver", "crisp":
+            return norm
+        default:
+            return nil
+        }
     }
 
     static func currentEpochMs() -> UInt64 {
@@ -510,6 +559,142 @@ final class RemoteQuickSequencer: @unchecked Sendable {
                 cmdSeq: seq,
                 sentMs: sent,
                 command: "hold_commit"
+            )
+        case .privacyWipe:
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "privacy_wipe"
+            )
+        case .toggleZeroRetention(let enabled):
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "toggle_zero_retention",
+                steerText: enabled ? "on" : "off"
+            )
+        case .selectModelRoute(let rawRoute):
+            guard let cleanRoute = Self.sanitizeModelRouteID(rawRoute) else { return nil }
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "select_model_route",
+                steerText: cleanRoute
+            )
+        case .setEffortTier(let rawTier):
+            guard let cleanTier = Self.sanitizeEffortTier(rawTier) else { return nil }
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "set_effort_tier",
+                steerText: cleanTier
+            )
+        case .setStreamQuality(let rawTier):
+            guard let cleanTier = Self.sanitizeStreamQuality(rawTier) else { return nil }
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "set_stream_quality",
+                steerText: cleanTier
+            )
+        case .pauseScreenStream(let paused):
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "pause_screen_stream",
+                steerText: paused ? "pause" : "resume"
+            )
+        case .retryLastStep(let rawStepID):
+            let cleanID = GoalRecipeGuard.sanitizeID(rawStepID)
+            guard !cleanID.isEmpty else { return nil }
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "retry_last_step",
+                steerText: cleanID
+            )
+        case .skipBlockedStep(let rawStepID):
+            let cleanID = GoalRecipeGuard.sanitizeID(rawStepID)
+            guard !cleanID.isEmpty else { return nil }
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "skip_blocked_step",
+                steerText: cleanID
+            )
+        case .approveCommitGate(let rawGateID, let holdMs):
+            let cleanID = GoalRecipeGuard.sanitizeID(rawGateID)
+            guard !cleanID.isEmpty,
+                  sent > 0,
+                  holdMs >= CommitGatePreviewArbiter.minHoldMs,
+                  holdMs <= 30_000 else {
+                return nil
+            }
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "approve_commit_gate",
+                steerText: "\(cleanID)@\(holdMs)"
+            )
+        case .denyCommitGate(let rawGateID):
+            let cleanID = GoalRecipeGuard.sanitizeID(rawGateID)
+            guard !cleanID.isEmpty else { return nil }
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "deny_commit_gate",
+                steerText: cleanID
+            )
+        case .setLocalFirstMode(let enabled):
+            let seq = nextSeq
+            nextSeq &+= 1
+            return RemoteQuickCommand(
+                deviceID: deviceID,
+                sessionEpoch: sessionEpoch,
+                cmdSeq: seq,
+                sentMs: sent,
+                command: "set_local_first_mode",
+                steerText: enabled ? "on" : "off"
             )
         }
     }
@@ -857,7 +1042,67 @@ struct PhoneRemoteCommandGuard: Sendable {
                 return .reject(reason: "invalid_change_item_id", ack: Self.ack(false, cmdSeq, "invalid_change_item_id"))
             }
             cleanSteer = raw
-        } else if !["pause", "resume", "undo", "undo_all", "barge_in", "hold_commit"].contains(cmd) {
+        } else if cmd == "toggle_zero_retention" {
+            let raw = (steerText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard raw == "on" || raw == "off" || raw == "true" || raw == "false" else {
+                return .reject(reason: "invalid_zero_retention_flag", ack: Self.ack(false, cmdSeq, "invalid_zero_retention_flag"))
+            }
+            cleanSteer = (raw == "on" || raw == "true") ? "on" : "off"
+        } else if cmd == "select_model_route" {
+            guard let cleanRoute = RemoteQuickSequencer.sanitizeModelRouteID(steerText ?? "") else {
+                return .reject(reason: "invalid_model_route", ack: Self.ack(false, cmdSeq, "invalid_model_route"))
+            }
+            cleanSteer = cleanRoute
+        } else if cmd == "set_effort_tier" {
+            guard let cleanTier = RemoteQuickSequencer.sanitizeEffortTier(steerText ?? "") else {
+                return .reject(reason: "invalid_effort_tier", ack: Self.ack(false, cmdSeq, "invalid_effort_tier"))
+            }
+            cleanSteer = cleanTier
+        } else if cmd == "set_stream_quality" {
+            guard let cleanTier = RemoteQuickSequencer.sanitizeStreamQuality(steerText ?? "") else {
+                return .reject(reason: "invalid_stream_quality", ack: Self.ack(false, cmdSeq, "invalid_stream_quality"))
+            }
+            cleanSteer = cleanTier
+        } else if cmd == "pause_screen_stream" {
+            let raw = (steerText ?? "pause").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard ["pause", "resume", "on", "off", "true", "false"].contains(raw) else {
+                return .reject(reason: "invalid_stream_pause_flag", ack: Self.ack(false, cmdSeq, "invalid_stream_pause_flag"))
+            }
+            cleanSteer = ["pause", "on", "true"].contains(raw) ? "pause" : "resume"
+        } else if cmd == "retry_last_step" || cmd == "skip_blocked_step" {
+            let raw = (steerText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty, GoalRecipeGuard.sanitizeID(raw) == raw else {
+                return .reject(reason: "invalid_timeline_step_id", ack: Self.ack(false, cmdSeq, "invalid_timeline_step_id"))
+            }
+            cleanSteer = raw
+        } else if cmd == "approve_commit_gate" {
+            guard let parsed = CommitGatePreviewArbiter.parseApprovalPayload(steerText ?? "") else {
+                return .reject(reason: "invalid_commit_gate_payload", ack: Self.ack(false, cmdSeq, "invalid_commit_gate_payload"))
+            }
+            guard parsed.holdMs >= CommitGatePreviewArbiter.minHoldMs else {
+                return .reject(reason: "commit_hold_too_short", ack: Self.ack(false, cmdSeq, "commit_hold_too_short"))
+            }
+            guard sentMs > 0 else {
+                return .reject(reason: "missing_sent_ms_for_commit_gate", ack: Self.ack(false, cmdSeq, "missing_sent_ms_for_commit_gate"))
+            }
+            let futureBound = nowMs > UInt64.max - maxFutureSkewMs ? UInt64.max : nowMs + maxFutureSkewMs
+            if sentMs > futureBound || (nowMs >= sentMs && nowMs - sentMs > maxConfirmTtlMs) {
+                return .reject(reason: "commit_gate_packet_expired_or_skewed", ack: Self.ack(false, cmdSeq, "commit_gate_packet_expired_or_skewed"))
+            }
+            cleanSteer = "\(parsed.gateID)@\(parsed.holdMs)"
+        } else if cmd == "deny_commit_gate" {
+            let raw = (steerText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !raw.isEmpty, GoalRecipeGuard.sanitizeID(raw) == raw else {
+                return .reject(reason: "invalid_commit_gate_id", ack: Self.ack(false, cmdSeq, "invalid_commit_gate_id"))
+            }
+            cleanSteer = raw
+        } else if cmd == "set_local_first_mode" {
+            let raw = (steerText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard raw == "on" || raw == "off" || raw == "true" || raw == "false" else {
+                return .reject(reason: "invalid_local_first_flag", ack: Self.ack(false, cmdSeq, "invalid_local_first_flag"))
+            }
+            cleanSteer = (raw == "on" || raw == "true") ? "on" : "off"
+        } else if !["pause", "resume", "undo", "undo_all", "barge_in", "hold_commit", "privacy_wipe"].contains(cmd) {
             return .reject(reason: "unknown_command", ack: Self.ack(false, cmdSeq, "unknown_command"))
         }
 
@@ -871,6 +1116,17 @@ struct PhoneRemoteCommandGuard: Sendable {
         case "undo_all": status = "undo_all_queued"
         case "barge_in": status = "barge_in_queued"
         case "hold_commit": status = "commit_held"
+        case "privacy_wipe": status = "privacy_wiped"
+        case "toggle_zero_retention": status = "zero_retention_updated"
+        case "select_model_route": status = "model_route_selected"
+        case "set_effort_tier": status = "effort_tier_updated"
+        case "set_stream_quality": status = "stream_quality_updated"
+        case "pause_screen_stream": status = "screen_stream_updated"
+        case "retry_last_step": status = "step_retry_queued"
+        case "skip_blocked_step": status = "step_skip_queued"
+        case "approve_commit_gate": status = "commit_gate_approved"
+        case "deny_commit_gate": status = "commit_gate_denied"
+        case "set_local_first_mode": status = "local_first_updated"
         case "quick_steer", "steer": status = "steer_queued"
         case "confirm_countdown", "confirm": status = "countdown_confirmed"
         case "select_local_model": status = "local_model_selected"
@@ -3482,6 +3738,1316 @@ enum DuplexVoiceRailArbiter {
             pendingCommittingAction: pending,
             generation: gen,
             palette: "pilotRose"
+        )
+    }
+}
+
+// MARK: - UF-32 Visual Progress & Speedometer Growth Card
+
+/// Scannable plain-language visual progress & local-AI speedometer growth card (`UF-32`).
+/// Renders pure-SwiftUI progress bars and sparklines across Mac, iPhone Duo, Dynamic Island,
+/// and Apple Watch in strict Pip trans palette (`pilotSky`/`pilotViolet`), zero prohibited colors.
+struct RemoteGrowthCard: Codable, Equatable, Sendable {
+    let headline: String
+    let speedupX: Double
+    let tokenSavingsPct: Int
+    let zeroTokenReplays: Int
+    let localTokPerSec: Double
+    let tokPerSecTrend: [Double]
+    let modelLabel: String
+    let palette: String
+
+    var compactBadge: String {
+        let spd = String(format: "%.1fx", speedupX)
+        return "\(spd) faster | \(tokenSavingsPct)% saved"
+    }
+
+    /// Normalized `[0.15...1.0]` bar heights for pure-SwiftUI sparkline rendering (safe on flat/empty arrays).
+    var sparklineNormalized: [Double] {
+        guard !tokPerSecTrend.isEmpty else { return [] }
+        let peak = max(tokPerSecTrend.max() ?? 1.0, 1.0)
+        return tokPerSecTrend.map { val in
+            let ratio = max(0.0, min(1.0, val / peak))
+            return 0.15 + ratio * 0.85
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case headline, palette
+        case speedupX = "speedup_x"
+        case tokenSavingsPct = "token_savings_pct"
+        case zeroTokenReplays = "zero_token_replays"
+        case localTokPerSec = "local_tok_per_sec"
+        case tokPerSecTrend = "tok_per_sec_trend"
+        case modelLabel = "model_label"
+    }
+}
+
+/// Fail-closed parser & rolling-trend synthesizer for `UF-32` Visual Progress & Speedometer Growth Card.
+enum GrowthCardParser {
+    static let maxHeadlineChars = 56
+    static let maxModelChars = 32
+    static let maxTrendPoints = 12
+
+    private static func clampDouble(_ raw: Double, min lo: Double, max hi: Double) -> Double {
+        guard raw.isFinite else { return lo }
+        return Swift.min(Swift.max(raw, lo), hi)
+    }
+
+    static func parse(_ dict: [String: Any]) -> RemoteGrowthCard? {
+        let src = (dict["growth_card"] as? [String: Any])
+            ?? (dict["visual_progress"] as? [String: Any])
+            ?? (dict["speedometer_growth"] as? [String: Any])
+            ?? dict
+        if let active = src["active"] as? Bool, !active {
+            return nil
+        }
+        let rawSpeed = (src["speedup_x"] as? NSNumber)?.doubleValue
+        let rawSavings = (src["token_savings_pct"] as? NSNumber)?.intValue
+        let rawZeroTok = (src["zero_token_replays"] as? NSNumber)?.intValue
+        let rawTps = (src["local_tok_per_sec"] as? NSNumber)?.doubleValue
+            ?? (src["tokens_per_sec"] as? NSNumber)?.doubleValue
+        guard rawSpeed != nil || rawSavings != nil || rawZeroTok != nil || rawTps != nil else {
+            return nil
+        }
+        let speedup = clampDouble(rawSpeed ?? 1.0, min: 1.0, max: 50.0)
+        let savings = min(max(rawSavings ?? 0, 0), 100)
+        let zeroTok = max(0, rawZeroTok ?? 0)
+        let tps = clampDouble(rawTps ?? 0.0, min: 0.0, max: 500.0)
+
+        var trend: [Double] = []
+        if let rawTrend = src["tok_per_sec_trend"] as? [NSNumber] {
+            trend = rawTrend.suffix(maxTrendPoints).map { clampDouble($0.doubleValue, min: 0.0, max: 500.0) }
+        }
+        if trend.isEmpty && tps > 0 {
+            trend = [tps]
+        }
+
+        let rawHead = (src["headline"] as? String) ?? "Pilot Speed & Savings"
+        let cleanHead = GoalDigestArbiter.scrubSensitiveBasenames(rawHead, maxChars: maxHeadlineChars)
+        let headline = cleanHead.isEmpty ? "Pilot Speed & Savings" : cleanHead
+
+        let rawModel = (src["model_label"] as? String) ?? (src["model_name"] as? String) ?? "Holo-Pilot-4B"
+        let cleanModel = GoalDigestArbiter.scrubSensitiveBasenames(rawModel, maxChars: maxModelChars)
+        let modelLabel = cleanModel.isEmpty ? "Holo-Pilot-4B" : cleanModel
+
+        let palette = (savings >= 50 || speedup >= 1.5 || tps >= 30.0) ? "pilotSky" : "pilotViolet"
+        return RemoteGrowthCard(
+            headline: headline,
+            speedupX: (speedup * 10.0).rounded() / 10.0,
+            tokenSavingsPct: savings,
+            zeroTokenReplays: zeroTok,
+            localTokPerSec: (tps * 10.0).rounded() / 10.0,
+            tokPerSecTrend: trend,
+            modelLabel: modelLabel,
+            palette: palette
+        )
+    }
+
+    static func synthesize(
+        efficiency: RemoteEfficiencySummary?,
+        speedometer: RemoteLocalSpeedometer?,
+        trendHistory: [Double]
+    ) -> RemoteGrowthCard? {
+        guard efficiency != nil || speedometer != nil else { return nil }
+        let savings = min(max(efficiency?.localFreePct ?? 0, 0), 100)
+        let zeroTok = max(0, efficiency?.zeroTokenReplays ?? 0)
+        let tps = clampDouble(speedometer?.tokensPerSec ?? 0.0, min: 0.0, max: 500.0)
+        let speedupBase = 1.0 + (Double(savings) / 100.0) * 1.5 + (zeroTok > 0 ? 0.5 : 0.0)
+        let speedup = (clampDouble(speedupBase, min: 1.0, max: 50.0) * 10.0).rounded() / 10.0
+        let cleanTrend = trendHistory.suffix(maxTrendPoints).map { clampDouble($0, min: 0.0, max: 500.0) }
+        let trend = cleanTrend.isEmpty ? (tps > 0 ? [tps] : []) : Array(cleanTrend)
+        let rawModel = speedometer?.modelName ?? efficiency?.activeModelDisplay ?? "Holo-Pilot-4B"
+        let cleanModel = GoalDigestArbiter.scrubSensitiveBasenames(rawModel, maxChars: maxModelChars)
+        let modelLabel = cleanModel.isEmpty ? "Holo-Pilot-4B" : cleanModel
+        let palette = (savings >= 50 || speedup >= 1.5 || tps >= 30.0) ? "pilotSky" : "pilotViolet"
+        return RemoteGrowthCard(
+            headline: "Pilot Speed & Savings",
+            speedupX: speedup,
+            tokenSavingsPct: savings,
+            zeroTokenReplays: zeroTok,
+            localTokPerSec: (tps * 10.0).rounded() / 10.0,
+            tokPerSecTrend: trend,
+            modelLabel: modelLabel,
+            palette: palette
+        )
+    }
+}
+
+// MARK: - UF-33 Privacy Shield & 1-Tap Zero-Retention Wipe Drawer
+
+/// Live Privacy Shield & Zero-Retention Wipe state wire-locked with Desktop `UF-20`
+/// (`privacy_shield.rs`: `zero_retention`, `sensitive_active`, `kv_epoch`, `entries_wiped`).
+/// Strict Pip trans palette (`pilotSky`/`pilotViolet`/`pilotRose`), zero prohibited colors, zero alerts.
+struct RemotePrivacyShieldDrawer: Codable, Equatable, Sendable {
+    let zeroRetention: Bool
+    let sensitiveActive: Bool
+    let kvEpoch: UInt64
+    let entriesWiped: Int
+    let redactionsTotal: Int
+    let lastWipeSummary: String
+    let palette: String
+
+    var compactBadge: String {
+        if sensitiveActive { return "Private Blank" }
+        if zeroRetention { return "Zero-Ret | KV e\(kvEpoch)" }
+        return "Shield | KV e\(kvEpoch)"
+    }
+
+    var statusHeadline: String {
+        if sensitiveActive { return "Private window blanked" }
+        return zeroRetention ? "Zero-Retention On" : "Privacy Shield Active"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case palette
+        case zeroRetention = "zero_retention"
+        case sensitiveActive = "sensitive_active"
+        case kvEpoch = "kv_epoch"
+        case entriesWiped = "entries_wiped"
+        case redactionsTotal = "redactions_total"
+        case lastWipeSummary = "last_wipe_summary"
+    }
+}
+
+/// Fail-closed parser & state updater for `UF-33` Privacy Shield & 1-Tap Zero-Retention Wipe Drawer.
+enum PrivacyShieldDrawerArbiter {
+    static let maxSummaryChars = 72
+
+    static func palette(zeroRetention: Bool, sensitiveActive: Bool, redactions: Int) -> String {
+        if sensitiveActive { return "pilotRose" }
+        if zeroRetention || redactions > 0 { return "pilotViolet" }
+        return "pilotSky"
+    }
+
+    static func parse(_ dict: [String: Any]) -> RemotePrivacyShieldDrawer? {
+        let src = (dict["privacy_drawer"] as? [String: Any])
+            ?? (dict["privacy_shield"] as? [String: Any])
+            ?? (dict["privacy_wipe"] as? [String: Any])
+            ?? dict
+        let hasSignal = src["zero_retention"] != nil
+            || src["sensitive_active"] != nil
+            || src["kv_epoch"] != nil
+            || src["entries_wiped"] != nil
+            || src["live_compactor_entries_wiped"] != nil
+        guard hasSignal else { return nil }
+
+        let zeroRet = src["zero_retention"] as? Bool ?? false
+        let sensitive = src["sensitive_active"] as? Bool ?? false
+        let kvEpoch = max(1, (src["kv_epoch"] as? NSNumber)?.uint64Value ?? 1)
+        let wiped = max(
+            0,
+            (src["entries_wiped"] as? NSNumber)?.intValue
+                ?? (src["live_compactor_entries_wiped"] as? NSNumber)?.intValue
+                ?? 0
+        )
+        let redactions = max(
+            0,
+            (src["redactions_total"] as? NSNumber)?.intValue
+                ?? (src["privacy_redactions"] as? NSNumber)?.intValue
+                ?? 0
+        )
+        let rawSummary = (src["last_wipe_summary"] as? String) ?? ""
+        let cleanSummary = GoalDigestArbiter.scrubSensitiveBasenames(rawSummary, maxChars: maxSummaryChars)
+        return RemotePrivacyShieldDrawer(
+            zeroRetention: zeroRet,
+            sensitiveActive: sensitive,
+            kvEpoch: kvEpoch,
+            entriesWiped: wiped,
+            redactionsTotal: redactions,
+            lastWipeSummary: cleanSummary,
+            palette: palette(zeroRetention: zeroRet, sensitiveActive: sensitive, redactions: redactions)
+        )
+    }
+
+    static func applyWipe(to existing: RemotePrivacyShieldDrawer?, wipedDelta: Int = 0) -> RemotePrivacyShieldDrawer {
+        let nextEpoch = max(1, (existing?.kvEpoch ?? 1)) &+ 1
+        let totalWiped = max(0, (existing?.entriesWiped ?? 0) + max(0, wipedDelta))
+        let zeroRet = existing?.zeroRetention ?? true
+        let redactions = existing?.redactionsTotal ?? 0
+        return RemotePrivacyShieldDrawer(
+            zeroRetention: zeroRet,
+            sensitiveActive: false,
+            kvEpoch: nextEpoch,
+            entriesWiped: totalWiped,
+            redactionsTotal: redactions,
+            lastWipeSummary: "Wiped session memory and bumped KV epoch \(nextEpoch).",
+            palette: palette(zeroRetention: zeroRet, sensitiveActive: false, redactions: redactions)
+        )
+    }
+
+    static func applyZeroRetention(_ enabled: Bool, to existing: RemotePrivacyShieldDrawer?) -> RemotePrivacyShieldDrawer {
+        let kvEpoch = max(1, existing?.kvEpoch ?? 1)
+        let sensitive = existing?.sensitiveActive ?? false
+        let wiped = existing?.entriesWiped ?? 0
+        let redactions = existing?.redactionsTotal ?? 0
+        let summary = enabled ? "Zero-Retention enabled: RAM-only session." : "Zero-Retention off: standard local cache."
+        return RemotePrivacyShieldDrawer(
+            zeroRetention: enabled,
+            sensitiveActive: sensitive,
+            kvEpoch: kvEpoch,
+            entriesWiped: wiped,
+            redactionsTotal: redactions,
+            lastWipeSummary: summary,
+            palette: palette(zeroRetention: enabled, sensitiveActive: sensitive, redactions: redactions)
+        )
+    }
+}
+
+// MARK: - UF-34 Universal Model & Effort Switcher Pill
+
+/// One selectable model route advertised dynamically by the Hub catalog (`Auto Smart`,
+/// `Local Holo4`, or any connected live/cloud model) with zero hardcoded provider bias.
+struct RemoteModelRouteOption: Codable, Equatable, Sendable, Identifiable {
+    let id: String
+    let label: String
+    let isLocal: Bool
+    let isAuto: Bool
+    let tokensPerSec: Double
+
+    var scopeTag: String {
+        if isAuto { return "Auto" }
+        return isLocal ? "Local" : "Cloud"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, label
+        case isLocal = "is_local"
+        case isAuto = "is_auto"
+        case tokensPerSec = "tokens_per_sec"
+    }
+}
+
+/// Live Universal Model & Effort Switcher Pill (`UF-34`) mirrored across Mac, iPhone Duo,
+/// Dynamic Island (`PilotPill`), and Apple Watch.
+/// Strict Pip trans palette (`pilotSky`/`pilotViolet`/`pilotRose`), zero modal alerts,
+/// scrubbed of API keys, tokens, and filesystem paths.
+struct RemoteModelEffortSwitcher: Codable, Equatable, Sendable {
+    let activeRouteID: String
+    let activeLabel: String
+    let isLocalActive: Bool
+    let isAutoActive: Bool
+    let effortTier: String
+    let tokensPerSec: Double
+    let options: [RemoteModelRouteOption]
+    let palette: String
+
+    var scopeTag: String {
+        if isAutoActive { return "Auto" }
+        return isLocalActive ? "Local" : "Cloud"
+    }
+
+    var effortDisplay: String {
+        switch effortTier {
+        case "fast": return "Fast"
+        case "deep": return "Deep"
+        default: return "Balanced"
+        }
+    }
+
+    var compactBadge: String {
+        let short = activeLabel.count > 16 ? String(activeLabel.prefix(16)) : activeLabel
+        let tps = Int(tokensPerSec.rounded())
+        if tps > 0 {
+            return "\(short) | \(effortDisplay) | \(tps) tok/s"
+        }
+        return "\(short) | \(effortDisplay)"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case options, palette
+        case activeRouteID = "active_route_id"
+        case activeLabel = "active_label"
+        case isLocalActive = "is_local_active"
+        case isAutoActive = "is_auto_active"
+        case effortTier = "effort_tier"
+        case tokensPerSec = "tokens_per_sec"
+    }
+}
+
+/// Fail-closed parser, catalog synthesizer, and optimistic updater for `UF-34`.
+enum ModelEffortSwitcherBroker {
+    static let maxOptions = 8
+    static let maxLabelChars = 28
+
+    static func scrubLabel(_ raw: String, maxChars: Int = maxLabelChars) -> String {
+        let base = GoalDigestArbiter.scrubSensitiveBasenames(raw, maxChars: maxChars * 2)
+        guard !base.isEmpty else { return "" }
+        let parts = base.split(whereSeparator: \.isWhitespace).map { token -> String in
+            let s = String(token)
+            if DuoHandoffBroker.looksLikeRawSecret(s) || s.lowercased().hasPrefix("bearer") {
+                return ""
+            }
+            return s
+        }.filter { !$0.isEmpty }
+        let joined = parts.joined(separator: " ")
+        return FleetAutoHealManager.clampAscii(joined, maxChars: maxChars)
+    }
+
+    static func clampTps(_ raw: Double) -> Double {
+        guard raw.isFinite else { return 0.0 }
+        let clamped = Swift.min(Swift.max(raw, 0.0), 999.9)
+        return (clamped * 10.0).rounded() / 10.0
+    }
+
+    static func palette(isLocal: Bool, isAuto: Bool, effortTier: String, throttled: Bool = false) -> String {
+        if throttled { return "pilotRose" }
+        if !isLocal && !isAuto { return "pilotViolet" }
+        if effortTier == "deep" { return "pilotViolet" }
+        return "pilotSky"
+    }
+
+    static func defaultOptions(localTps: Double = 0.0) -> [RemoteModelRouteOption] {
+        [
+            RemoteModelRouteOption(id: "auto_smart", label: "Auto Smart", isLocal: true, isAuto: true, tokensPerSec: clampTps(localTps)),
+            RemoteModelRouteOption(id: "local_holo4", label: "Local Holo4", isLocal: true, isAuto: false, tokensPerSec: clampTps(localTps)),
+        ]
+    }
+
+    static func parse(_ dict: [String: Any]) -> RemoteModelEffortSwitcher? {
+        let src = (dict["model_switcher"] as? [String: Any])
+            ?? (dict["universal_model_switcher"] as? [String: Any])
+            ?? (dict["model_catalog"] as? [String: Any])
+            ?? dict
+        let hasSignal = src["active_route_id"] != nil
+            || src["effort_tier"] != nil
+            || src["options"] != nil
+            || src["routes"] != nil
+            || src["catalog_models"] != nil
+        guard hasSignal else { return nil }
+
+        let effort = RemoteQuickSequencer.sanitizeEffortTier(src["effort_tier"] as? String ?? "balanced") ?? "balanced"
+        let rawTps = (src["tokens_per_sec"] as? NSNumber)?.doubleValue
+            ?? (src["tok_s"] as? NSNumber)?.doubleValue
+            ?? 0.0
+        let tps = clampTps(rawTps)
+        let throttled = (src["throttled"] as? Bool ?? false) || (src["fell_back"] as? Bool ?? false)
+
+        var seen: Set<String> = []
+        var options: [RemoteModelRouteOption] = []
+
+        func appendOption(_ opt: RemoteModelRouteOption) {
+            guard options.count < maxOptions, seen.insert(opt.id).inserted else { return }
+            options.append(opt)
+        }
+
+        // Always keep Auto Smart & Local Holo4 first with zero third-party provider bias.
+        for base in defaultOptions(localTps: tps) {
+            appendOption(base)
+        }
+
+        if let rawOpts = (src["options"] as? [[String: Any]]) ?? (src["routes"] as? [[String: Any]]) {
+            for item in rawOpts {
+                guard let rawID = item["id"] as? String,
+                      let cleanID = RemoteQuickSequencer.sanitizeModelRouteID(rawID) else { continue }
+                let rawLabel = (item["label"] as? String) ?? (item["name"] as? String) ?? cleanID
+                let label = scrubLabel(rawLabel)
+                guard !label.isEmpty else { continue }
+                let isAuto = (item["is_auto"] as? Bool) ?? (cleanID == "auto_smart")
+                let isLocal = (item["is_local"] as? Bool) ?? (cleanID.hasPrefix("local_") || isAuto)
+                let optTps = clampTps((item["tokens_per_sec"] as? NSNumber)?.doubleValue ?? (isLocal ? tps : 0.0))
+                if cleanID == "auto_smart" || cleanID == "local_holo4" {
+                    if let idx = options.firstIndex(where: { $0.id == cleanID }) {
+                        options[idx] = RemoteModelRouteOption(id: cleanID, label: label, isLocal: isLocal, isAuto: isAuto, tokensPerSec: optTps)
+                    }
+                } else {
+                    appendOption(RemoteModelRouteOption(id: cleanID, label: label, isLocal: isLocal, isAuto: isAuto, tokensPerSec: optTps))
+                }
+            }
+        } else if let rawModels = src["catalog_models"] as? [String] {
+            for raw in rawModels {
+                guard let cleanID = RemoteQuickSequencer.sanitizeModelRouteID(raw) else { continue }
+                let label = scrubLabel(raw)
+                guard !label.isEmpty else { continue }
+                let low = cleanID.lowercased()
+                let isLocal = low.hasPrefix("local") || low.contains("holo")
+                appendOption(RemoteModelRouteOption(id: cleanID, label: label, isLocal: isLocal, isAuto: false, tokensPerSec: isLocal ? tps : 0.0))
+            }
+        }
+
+        let requestedActive = (src["active_route_id"] as? String).flatMap(RemoteQuickSequencer.sanitizeModelRouteID) ?? "auto_smart"
+        let matched = options.first(where: { $0.id == requestedActive }) ?? options[0]
+        let explicitLabel = (src["active_label"] as? String).map { scrubLabel($0) }.flatMap { $0.isEmpty ? nil : $0 }
+        let activeLabel = explicitLabel ?? matched.label
+        let activeTps = tps > 0 ? tps : matched.tokensPerSec
+        let isLocal = (src["is_local_active"] as? Bool) ?? matched.isLocal
+        let isAuto = (src["is_auto_active"] as? Bool) ?? matched.isAuto
+        return RemoteModelEffortSwitcher(
+            activeRouteID: matched.id,
+            activeLabel: activeLabel,
+            isLocalActive: isLocal,
+            isAutoActive: isAuto,
+            effortTier: effort,
+            tokensPerSec: activeTps,
+            options: options,
+            palette: palette(isLocal: isLocal, isAuto: isAuto, effortTier: effort, throttled: throttled)
+        )
+    }
+
+    static func synthesize(
+        localModels: [RemoteLocalModel]?,
+        speedometer: RemoteLocalSpeedometer?,
+        catalogModels: [String]?,
+        activeModel: String?,
+        existing: RemoteModelEffortSwitcher?
+    ) -> RemoteModelEffortSwitcher? {
+        let localTps = clampTps(speedometer?.tokensPerSec ?? existing?.tokensPerSec ?? 0.0)
+        let hasInputs = (localModels?.isEmpty == false) || speedometer != nil || (catalogModels?.isEmpty == false) || existing != nil
+        guard hasInputs else { return nil }
+        var opts = defaultOptions(localTps: localTps)
+        var seen = Set(opts.map(\.id))
+        if let catalogModels {
+            for raw in catalogModels {
+                guard opts.count < maxOptions,
+                      let cleanID = RemoteQuickSequencer.sanitizeModelRouteID(raw),
+                      seen.insert(cleanID).inserted else { continue }
+                let label = scrubLabel(raw)
+                guard !label.isEmpty else { continue }
+                let low = cleanID.lowercased()
+                let isLocal = low.hasPrefix("local") || low.contains("holo")
+                opts.append(RemoteModelRouteOption(id: cleanID, label: label, isLocal: isLocal, isAuto: false, tokensPerSec: isLocal ? localTps : 0.0))
+            }
+        }
+        let effort = existing?.effortTier ?? "balanced"
+        let candidateID = existing?.activeRouteID
+            ?? activeModel.flatMap(RemoteQuickSequencer.sanitizeModelRouteID)
+            ?? "auto_smart"
+        let matched = opts.first(where: { $0.id == candidateID }) ?? opts[0]
+        let throttled = speedometer?.thermalState == "quiet_throttled"
+        return RemoteModelEffortSwitcher(
+            activeRouteID: matched.id,
+            activeLabel: matched.label,
+            isLocalActive: matched.isLocal,
+            isAutoActive: matched.isAuto,
+            effortTier: effort,
+            tokensPerSec: matched.isLocal || matched.isAuto ? localTps : matched.tokensPerSec,
+            options: opts,
+            palette: palette(isLocal: matched.isLocal, isAuto: matched.isAuto, effortTier: effort, throttled: throttled)
+        )
+    }
+
+    static func applyRoute(_ rawRouteID: String, to existing: RemoteModelEffortSwitcher?) -> RemoteModelEffortSwitcher {
+        let cleanID = RemoteQuickSequencer.sanitizeModelRouteID(rawRouteID) ?? "auto_smart"
+        let opts = existing?.options.isEmpty == false ? (existing?.options ?? defaultOptions()) : defaultOptions()
+        let effort = existing?.effortTier ?? "balanced"
+        let matched = opts.first(where: { $0.id == cleanID })
+        let label = matched?.label ?? scrubLabel(cleanID)
+        let isAuto = matched?.isAuto ?? (cleanID == "auto_smart")
+        let isLocal = matched?.isLocal ?? (cleanID.hasPrefix("local_") || isAuto)
+        let tps = matched?.tokensPerSec ?? (isLocal || isAuto ? (existing?.tokensPerSec ?? 0.0) : 0.0)
+        return RemoteModelEffortSwitcher(
+            activeRouteID: cleanID,
+            activeLabel: label.isEmpty ? "Auto Smart" : label,
+            isLocalActive: isLocal,
+            isAutoActive: isAuto,
+            effortTier: effort,
+            tokensPerSec: clampTps(tps),
+            options: opts,
+            palette: palette(isLocal: isLocal, isAuto: isAuto, effortTier: effort)
+        )
+    }
+
+    static func applyEffort(_ rawTier: String, to existing: RemoteModelEffortSwitcher?) -> RemoteModelEffortSwitcher {
+        let tier = RemoteQuickSequencer.sanitizeEffortTier(rawTier) ?? "balanced"
+        let base = existing ?? RemoteModelEffortSwitcher(
+            activeRouteID: "auto_smart",
+            activeLabel: "Auto Smart",
+            isLocalActive: true,
+            isAutoActive: true,
+            effortTier: tier,
+            tokensPerSec: 0.0,
+            options: defaultOptions(),
+            palette: palette(isLocal: true, isAuto: true, effortTier: tier)
+        )
+        return RemoteModelEffortSwitcher(
+            activeRouteID: base.activeRouteID,
+            activeLabel: base.activeLabel,
+            isLocalActive: base.isLocalActive,
+            isAutoActive: base.isAutoActive,
+            effortTier: tier,
+            tokensPerSec: base.tokensPerSec,
+            options: base.options,
+            palette: palette(isLocal: base.isLocalActive, isAuto: base.isAutoActive, effortTier: tier)
+        )
+    }
+}
+
+// MARK: - UF-35 Live Stream Health & Quality Control Strip
+
+/// Live Stream Health & Quality Control Strip (`UF-35`) matching Desktop `AF-24`/`AF-36`/`AF-41`
+/// (`video_cadence`/`latency_governor`/`live_compactor`): plain 5th-grade stream telemetry
+/// (delta `%` saved, round-trip `ms`, `KV` epoch, session health) + 1-tap `Auto`/`Saver`/`Crisp`
+/// and `Pause Screen`. Strict Pip trans palette (`pilotSky`/`pilotViolet`/`pilotRose`), zero alerts.
+struct RemoteStreamHealthStrip: Codable, Equatable, Sendable {
+    let qualityTier: String
+    let streamPaused: Bool
+    let deltaSavedPct: Int
+    let rttMs: Int
+    let kvEpoch: UInt64
+    let sessionHealth: String
+    let healthLine: String
+    let palette: String
+
+    var qualityDisplay: String {
+        switch qualityTier {
+        case "saver": return "Saver"
+        case "crisp": return "Crisp"
+        default: return "Auto"
+        }
+    }
+
+    var compactBadge: String {
+        if streamPaused {
+            return "Screen Paused | KV e\(kvEpoch)"
+        }
+        if deltaSavedPct > 0 && rttMs > 0 {
+            return "\(qualityDisplay) | \(deltaSavedPct)% saved | \(rttMs) ms"
+        }
+        if rttMs > 0 {
+            return "\(qualityDisplay) | \(rttMs) ms"
+        }
+        return "\(qualityDisplay) | KV e\(kvEpoch)"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case palette
+        case qualityTier = "quality_tier"
+        case streamPaused = "stream_paused"
+        case deltaSavedPct = "delta_saved_pct"
+        case rttMs = "rtt_ms"
+        case kvEpoch = "kv_epoch"
+        case sessionHealth = "session_health"
+        case healthLine = "health_line"
+    }
+}
+
+/// Fail-closed parser & optimistic updater for `UF-35` Live Stream Health & Quality Control Strip.
+enum StreamHealthStripArbiter {
+    static let maxHealthLineChars = 96
+
+    static func clampInt(_ raw: Double, min lo: Int, max hi: Int) -> Int {
+        guard raw.isFinite else { return lo }
+        let clamped = Swift.min(Swift.max(raw, Double(lo)), Double(hi))
+        return Int(clamped.rounded())
+    }
+
+    static func palette(paused: Bool, qualityTier: String, rttMs: Int, health: String) -> String {
+        if rttMs >= 600 || health == "slow" || health == "degraded" { return "pilotRose" }
+        if paused || qualityTier == "saver" || health == "busy" { return "pilotViolet" }
+        return "pilotSky"
+    }
+
+    static func plainLine(paused: Bool, deltaPct: Int, rttMs: Int, kvEpoch: UInt64, health: String) -> String {
+        if paused {
+            return "Screen sharing is paused. Tap Resume Screen anytime (KV e\(kvEpoch))."
+        }
+        let feel = rttMs >= 600 || health == "slow"
+            ? "Connection is slow"
+            : (rttMs >= 200 || health == "busy" ? "Connection is busy" : "Screen is smooth")
+        if deltaPct > 0 && rttMs > 0 {
+            return "\(feel). Saving \(deltaPct)% screen data, \(rttMs) ms ping (KV e\(kvEpoch))."
+        }
+        if rttMs > 0 {
+            return "\(feel). \(rttMs) ms ping (KV e\(kvEpoch))."
+        }
+        return "\(feel). Live stream ready (KV e\(kvEpoch))."
+    }
+
+    static func parse(_ dict: [String: Any]) -> RemoteStreamHealthStrip? {
+        let src = (dict["stream_health"] as? [String: Any])
+            ?? (dict["video_cadence"] as? [String: Any])
+            ?? (dict["latency_governor"] as? [String: Any])
+            ?? (dict["live_compactor"] as? [String: Any])
+            ?? dict
+        let hasSignal = src["quality_tier"] != nil
+            || src["stream_paused"] != nil
+            || src["delta_saved_pct"] != nil
+            || src["rtt_ms"] != nil
+            || src["session_health"] != nil
+        guard hasSignal else { return nil }
+
+        let quality = RemoteQuickSequencer.sanitizeStreamQuality(src["quality_tier"] as? String ?? "auto") ?? "auto"
+        let paused = src["stream_paused"] as? Bool ?? false
+        let rawDelta = (src["delta_saved_pct"] as? NSNumber)?.doubleValue
+            ?? (src["token_savings_pct"] as? NSNumber)?.doubleValue
+            ?? 0.0
+        let deltaPct = clampInt(rawDelta, min: 0, max: 100)
+        let rawRtt = (src["rtt_ms"] as? NSNumber)?.doubleValue
+            ?? (src["round_trip_ms"] as? NSNumber)?.doubleValue
+            ?? 0.0
+        let rttMs = clampInt(rawRtt, min: 0, max: 60_000)
+        let kvEpoch = max(1, (src["kv_epoch"] as? NSNumber)?.uint64Value ?? 1)
+        let rawHealth = (src["session_health"] as? String ?? (paused ? "paused" : (rttMs >= 600 ? "slow" : (rttMs >= 200 ? "busy" : "smooth"))))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let health: String
+        switch rawHealth {
+        case "paused", "smooth", "steady", "busy", "slow", "degraded":
+            health = rawHealth
+        default:
+            health = paused ? "paused" : "smooth"
+        }
+        let customLine = (src["health_line"] as? String)
+            .map { ModelEffortSwitcherBroker.scrubLabel($0, maxChars: maxHealthLineChars) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let line = customLine ?? plainLine(paused: paused, deltaPct: deltaPct, rttMs: rttMs, kvEpoch: kvEpoch, health: health)
+        return RemoteStreamHealthStrip(
+            qualityTier: quality,
+            streamPaused: paused,
+            deltaSavedPct: deltaPct,
+            rttMs: rttMs,
+            kvEpoch: kvEpoch,
+            sessionHealth: health,
+            healthLine: line,
+            palette: palette(paused: paused, qualityTier: quality, rttMs: rttMs, health: health)
+        )
+    }
+
+    static func applyQuality(_ rawTier: String, to existing: RemoteStreamHealthStrip?, kvEpochFallback: UInt64 = 1) -> RemoteStreamHealthStrip {
+        let tier = RemoteQuickSequencer.sanitizeStreamQuality(rawTier) ?? "auto"
+        let paused = existing?.streamPaused ?? false
+        let deltaPct = existing?.deltaSavedPct ?? (tier == "saver" ? 75 : (tier == "crisp" ? 45 : 65))
+        let rttMs = existing?.rttMs ?? 0
+        let kvEpoch = max(1, existing?.kvEpoch ?? kvEpochFallback)
+        let health = paused ? "paused" : (existing?.sessionHealth ?? "smooth")
+        return RemoteStreamHealthStrip(
+            qualityTier: tier,
+            streamPaused: paused,
+            deltaSavedPct: deltaPct,
+            rttMs: rttMs,
+            kvEpoch: kvEpoch,
+            sessionHealth: health,
+            healthLine: plainLine(paused: paused, deltaPct: deltaPct, rttMs: rttMs, kvEpoch: kvEpoch, health: health),
+            palette: palette(paused: paused, qualityTier: tier, rttMs: rttMs, health: health)
+        )
+    }
+
+    static func applyPaused(_ paused: Bool, to existing: RemoteStreamHealthStrip?, kvEpochFallback: UInt64 = 1) -> RemoteStreamHealthStrip {
+        let tier = existing?.qualityTier ?? "auto"
+        let deltaPct = existing?.deltaSavedPct ?? 0
+        let rttMs = existing?.rttMs ?? 0
+        let kvEpoch = max(1, existing?.kvEpoch ?? kvEpochFallback)
+        let health = paused ? "paused" : "smooth"
+        return RemoteStreamHealthStrip(
+            qualityTier: tier,
+            streamPaused: paused,
+            deltaSavedPct: deltaPct,
+            rttMs: rttMs,
+            kvEpoch: kvEpoch,
+            sessionHealth: health,
+            healthLine: plainLine(paused: paused, deltaPct: deltaPct, rttMs: rttMs, kvEpoch: kvEpoch, health: health),
+            palette: palette(paused: paused, qualityTier: tier, rttMs: rttMs, health: health)
+        )
+    }
+}
+
+// MARK: - UF-36 Plain-English Live Action Timeline & Safe Step-Recovery Drawer
+
+/// One plain 5th-grade step inside the Live Action Timeline (`UF-36`):
+/// `done` (`pilotSky`), `active`/`waiting`/`skipped` (`pilotViolet`), or `blocked` (`pilotRose`).
+/// Committing steps refuse blind auto-retry fail-closed (`commit_retry_blocked`).
+struct RemoteActionTimelineStep: Codable, Equatable, Sendable, Identifiable {
+    let stepID: String
+    let title: String
+    let status: String
+    let causeLine: String
+    let isCommitting: Bool
+    let palette: String
+
+    var id: String { stepID }
+    var canSafeRetry: Bool { status == "blocked" && !isCommitting }
+    var canSkip: Bool { status == "blocked" }
+
+    enum CodingKeys: String, CodingKey {
+        case title, status, palette
+        case stepID = "step_id"
+        case causeLine = "cause_line"
+        case isCommitting = "is_committing"
+    }
+}
+
+/// Live Action Timeline & Safe Step-Recovery Drawer (`UF-36`) mirrored across Mac, iPhone Duo,
+/// Dynamic Island (`PilotPill`), and Apple Watch, capped at the latest `6` steps in strict Pip trans palette.
+struct RemoteActionTimelineDrawer: Codable, Equatable, Sendable {
+    let goalID: String
+    let steps: [RemoteActionTimelineStep]
+    let blockedStepID: String?
+    let blockedIsCommitting: Bool
+    let palette: String
+
+    var doneCount: Int { steps.filter { $0.status == "done" }.count }
+
+    var compactBadge: String {
+        if blockedStepID != nil {
+            return blockedIsCommitting ? "Confirm step" : "Step blocked"
+        }
+        if let active = steps.first(where: { $0.status == "active" || $0.status == "waiting" }) {
+            let short = active.title.count > 18 ? String(active.title.prefix(18)) : active.title
+            return short
+        }
+        return "Done \(doneCount)/\(steps.count)"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case steps, palette
+        case goalID = "goal_id"
+        case blockedStepID = "blocked_step_id"
+        case blockedIsCommitting = "blocked_is_committing"
+    }
+}
+
+/// Fail-closed parser & recovery gate for `UF-36` Live Action Timeline & Safe Step-Recovery Drawer.
+enum ActionTimelineArbiter {
+    static let maxSteps = 6
+    static let maxTitleChars = 64
+    static let maxCauseChars = 80
+
+    private static let committingVerbs: [String] = [
+        "send", "buy", "pay", "purchase", "delete", "erase",
+        "remove", "sign out", "submit", "transfer", "publish", "checkout",
+    ]
+
+    static func looksCommitting(_ text: String) -> Bool {
+        let low = text.lowercased()
+        let words = low.split { ch in !(ch.isASCII && (ch.isLetter || ch.isNumber)) }.map(String.init)
+        if low.contains("sign out") { return true }
+        return words.contains { committingVerbs.contains($0) }
+    }
+
+    static func paletteForStatus(_ status: String) -> String {
+        switch status {
+        case "done": return "pilotSky"
+        case "blocked": return "pilotRose"
+        default: return "pilotViolet"
+        }
+    }
+
+    static func parse(_ dict: [String: Any]) -> RemoteActionTimelineDrawer? {
+        let src = (dict["action_timeline"] as? [String: Any])
+            ?? (dict["step_timeline"] as? [String: Any])
+            ?? (dict["step_recovery"] as? [String: Any])
+            ?? dict
+        guard let rawSteps = src["steps"] as? [[String: Any]], !rawSteps.isEmpty else {
+            return nil
+        }
+        let rawGoal = (src["goal_id"] as? String) ?? "goal-live"
+        let cleanGoal = GoalRecipeGuard.sanitizeID(rawGoal)
+        let goalID = cleanGoal.isEmpty ? "goal-live" : cleanGoal
+
+        var parsed: [RemoteActionTimelineStep] = []
+        for (idx, item) in rawSteps.suffix(maxSteps).enumerated() {
+            let rawID = (item["step_id"] as? String) ?? (item["id"] as? String) ?? "step-\(idx + 1)"
+            let cleanID = GoalRecipeGuard.sanitizeID(rawID)
+            let stepID = cleanID.isEmpty ? "step-\(idx + 1)" : cleanID
+            let rawTitle = (item["title"] as? String) ?? (item["label"] as? String) ?? ""
+            let title = ModelEffortSwitcherBroker.scrubLabel(rawTitle, maxChars: maxTitleChars)
+            guard !title.isEmpty else { continue }
+            let rawStatus = (item["status"] as? String ?? "waiting").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let status: String
+            switch rawStatus {
+            case "done", "completed": status = "done"
+            case "active", "running": status = "active"
+            case "blocked", "failed": status = "blocked"
+            case "skipped": status = "skipped"
+            default: status = "waiting"
+            }
+            let rawCause = (item["cause_line"] as? String) ?? (item["cause"] as? String) ?? (item["reason"] as? String) ?? ""
+            let cause = ModelEffortSwitcherBroker.scrubLabel(rawCause, maxChars: maxCauseChars)
+            let explicitCommit = item["is_committing"] as? Bool ?? false
+            let committing = explicitCommit || looksCommitting(title) || looksCommitting(cause)
+            parsed.append(RemoteActionTimelineStep(
+                stepID: stepID,
+                title: title,
+                status: status,
+                causeLine: cause,
+                isCommitting: committing,
+                palette: paletteForStatus(status)
+            ))
+        }
+        guard !parsed.isEmpty else { return nil }
+        return buildDrawer(goalID: goalID, steps: parsed)
+    }
+
+    static func buildDrawer(goalID: String, steps: [RemoteActionTimelineStep]) -> RemoteActionTimelineDrawer {
+        let capped = Array(steps.suffix(maxSteps))
+        let blocked = capped.last(where: { $0.status == "blocked" })
+        let hasActive = capped.contains(where: { $0.status == "active" || $0.status == "waiting" })
+        let pal = blocked != nil ? "pilotRose" : (hasActive ? "pilotViolet" : "pilotSky")
+        return RemoteActionTimelineDrawer(
+            goalID: goalID,
+            steps: capped,
+            blockedStepID: blocked?.stepID,
+            blockedIsCommitting: blocked?.isCommitting ?? false,
+            palette: pal
+        )
+    }
+
+    static func canRetry(stepID rawID: String, in drawer: RemoteActionTimelineDrawer?) -> (allowed: Bool, status: String) {
+        guard let drawer else { return (false, "no_active_timeline") }
+        let cleanID = GoalRecipeGuard.sanitizeID(rawID)
+        let target: RemoteActionTimelineStep?
+        if cleanID == "latest", let bid = drawer.blockedStepID {
+            target = drawer.steps.first(where: { $0.stepID == bid })
+        } else {
+            target = drawer.steps.first(where: { $0.stepID == cleanID })
+        }
+        guard let step = target, step.status == "blocked" else {
+            return (false, "step_not_blocked")
+        }
+        if step.isCommitting {
+            return (false, "commit_retry_blocked")
+        }
+        return (true, "step_retry_queued")
+    }
+
+    static func canSkip(stepID rawID: String, in drawer: RemoteActionTimelineDrawer?) -> (allowed: Bool, status: String) {
+        guard let drawer else { return (false, "no_active_timeline") }
+        let cleanID = GoalRecipeGuard.sanitizeID(rawID)
+        let target: RemoteActionTimelineStep?
+        if cleanID == "latest", let bid = drawer.blockedStepID {
+            target = drawer.steps.first(where: { $0.stepID == bid })
+        } else {
+            target = drawer.steps.first(where: { $0.stepID == cleanID })
+        }
+        guard let step = target, step.status == "blocked" else {
+            return (false, "step_not_blocked")
+        }
+        return (true, "step_skip_queued")
+    }
+
+    static func applyRetry(stepID rawID: String, to drawer: RemoteActionTimelineDrawer) -> RemoteActionTimelineDrawer {
+        let resolvedID = rawID == "latest" ? (drawer.blockedStepID ?? rawID) : rawID
+        let updated = drawer.steps.map { step -> RemoteActionTimelineStep in
+            guard step.stepID == resolvedID, step.canSafeRetry else { return step }
+            return RemoteActionTimelineStep(
+                stepID: step.stepID,
+                title: step.title,
+                status: "active",
+                causeLine: "",
+                isCommitting: step.isCommitting,
+                palette: "pilotViolet"
+            )
+        }
+        return buildDrawer(goalID: drawer.goalID, steps: updated)
+    }
+
+    static func applySkip(stepID rawID: String, to drawer: RemoteActionTimelineDrawer) -> RemoteActionTimelineDrawer {
+        let resolvedID = rawID == "latest" ? (drawer.blockedStepID ?? rawID) : rawID
+        let updated = drawer.steps.map { step -> RemoteActionTimelineStep in
+            guard step.stepID == resolvedID, step.canSkip else { return step }
+            return RemoteActionTimelineStep(
+                stepID: step.stepID,
+                title: step.title,
+                status: "skipped",
+                causeLine: "Skipped by you.",
+                isCommitting: step.isCommitting,
+                palette: "pilotViolet"
+            )
+        }
+        return buildDrawer(goalID: drawer.goalID, steps: updated)
+    }
+}
+
+// MARK: - UF-37 Plain-English Commit-Gate Preview Card
+
+/// Plain-English Commit-Gate Preview Card (`UF-37`) shown whenever Pilot pauses before
+/// an irreversible committing step (`send`, `delete`, `buy`, `publish`).
+/// Always requires explicit hold-to-confirm (`approve_commit_gate` with verified `gate_id`
+/// and measured `hold_ms >= required_hold_ms`) or 1-tap `Cancel` (`deny_commit_gate`),
+/// and auto-expires fail-closed to `denied` on timeout.
+struct RemoteCommitGatePreview: Codable, Equatable, Sendable, Identifiable {
+    let gateID: String
+    let kind: String
+    let whoWhere: String
+    let whatSummary: String
+    let cannotUndo: Bool
+    let status: String
+    let expiresAtMs: UInt64
+    let requiredHoldMs: Int
+    let palette: String
+
+    var id: String { gateID }
+
+    var actionWord: String {
+        switch kind {
+        case "delete": return "Delete"
+        case "buy": return "Buy"
+        case "publish": return "Publish"
+        default: return "Send"
+        }
+    }
+
+    func isPending(nowMs: UInt64) -> Bool {
+        status == "pending" && expiresAtMs > 0 && nowMs < expiresAtMs
+    }
+
+    func remainingSeconds(nowMs: UInt64) -> Int {
+        guard isPending(nowMs: nowMs) else { return 0 }
+        let remMs = expiresAtMs - nowMs
+        return max(1, Int((remMs + 999) / 1000))
+    }
+
+    var compactBadge: String {
+        switch status {
+        case "pending": return "Can't undo: \(actionWord)"
+        case "approved": return "Confirmed \(actionWord)"
+        default: return "Canceled \(actionWord)"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, status, palette
+        case gateID = "gate_id"
+        case whoWhere = "who_where"
+        case whatSummary = "what_summary"
+        case cannotUndo = "cannot_undo"
+        case expiresAtMs = "expires_at_ms"
+        case requiredHoldMs = "required_hold_ms"
+    }
+}
+
+/// Fail-closed parser, expiry resolver, and approval gate for `UF-37` Commit-Gate Preview Cards.
+enum CommitGatePreviewArbiter {
+    static let maxWhoChars = 64
+    static let maxWhatChars = 96
+    static let minHoldMs = 800
+    static let defaultHoldMs = 1200
+    static let maxHoldMs = 3000
+
+    static func normalizeKind(_ raw: String) -> String {
+        let low = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch low {
+        case "delete", "erase", "remove", "trash", "wipe":
+            return "delete"
+        case "buy", "pay", "purchase", "checkout", "subscribe", "transfer":
+            return "buy"
+        case "publish", "post", "release", "deploy", "submit":
+            return "publish"
+        default:
+            return "send"
+        }
+    }
+
+    static func parseApprovalPayload(_ raw: String) -> (gateID: String, holdMs: Int)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "@", maxSplits: 1)
+        guard parts.count == 2 else { return nil }
+        let gid = String(parts[0])
+        guard !gid.isEmpty, GoalRecipeGuard.sanitizeID(gid) == gid else { return nil }
+        guard let holdMs = Int(parts[1]), holdMs > 0, holdMs <= 30_000 else { return nil }
+        return (gid, holdMs)
+    }
+
+    static func parse(_ dict: [String: Any], nowMs: UInt64 = RemoteQuickSequencer.currentEpochMs()) -> RemoteCommitGatePreview? {
+        let src = (dict["commit_gate"] as? [String: Any])
+            ?? (dict["commit_gate_preview"] as? [String: Any])
+            ?? dict
+        guard let rawGateID = (src["gate_id"] as? String) ?? (src["id"] as? String) else {
+            return nil
+        }
+        let cleanID = GoalRecipeGuard.sanitizeID(rawGateID)
+        guard !cleanID.isEmpty else { return nil }
+
+        let rawKind = (src["kind"] as? String) ?? (src["action"] as? String) ?? (src["verb"] as? String) ?? "send"
+        let kind = normalizeKind(rawKind)
+
+        let rawWho = (src["who_where"] as? String)
+            ?? (src["destination"] as? String)
+            ?? (src["app"] as? String)
+            ?? "Current app"
+        let scrubbedWho = ModelEffortSwitcherBroker.scrubLabel(rawWho, maxChars: maxWhoChars)
+        let whoWhere = scrubbedWho.isEmpty ? "Current app" : scrubbedWho
+
+        let rawWhat = (src["what_summary"] as? String)
+            ?? (src["what"] as? String)
+            ?? (src["summary"] as? String)
+            ?? ""
+        let scrubbedWhat = ModelEffortSwitcherBroker.scrubLabel(rawWhat, maxChars: maxWhatChars)
+        guard !scrubbedWhat.isEmpty else { return nil }
+
+        let rawHold = (src["required_hold_ms"] as? NSNumber)?.intValue ?? defaultHoldMs
+        let requiredHoldMs = min(max(rawHold, minHoldMs), maxHoldMs)
+
+        let rawExpires = (src["expires_at_ms"] as? NSNumber)?.uint64Value ?? 0
+        let ttlSec = (src["ttl_seconds"] as? NSNumber)?.intValue ?? 20
+        let boundedTTL = UInt64(min(max(ttlSec, 1), 120))
+        let expiresAtMs: UInt64
+        if rawExpires > 0 {
+            expiresAtMs = rawExpires
+        } else {
+            expiresAtMs = nowMs &+ (boundedTTL * 1000)
+        }
+
+        let rawStatus = (src["status"] as? String ?? "pending").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let initialStatus: String
+        switch rawStatus {
+        case "approved", "confirmed":
+            initialStatus = "approved"
+        case "denied", "canceled", "cancelled", "expired":
+            initialStatus = "denied"
+        default:
+            initialStatus = "pending"
+        }
+
+        let finalStatus = (initialStatus == "pending" && (expiresAtMs == 0 || nowMs >= expiresAtMs))
+            ? "denied"
+            : initialStatus
+        let palette = finalStatus == "pending"
+            ? "pilotRose"
+            : (finalStatus == "approved" ? "pilotSky" : "pilotViolet")
+
+        return RemoteCommitGatePreview(
+            gateID: cleanID,
+            kind: kind,
+            whoWhere: whoWhere,
+            whatSummary: scrubbedWhat,
+            cannotUndo: true,
+            status: finalStatus,
+            expiresAtMs: expiresAtMs,
+            requiredHoldMs: requiredHoldMs,
+            palette: palette
+        )
+    }
+
+    static func resolveExpiry(_ gate: RemoteCommitGatePreview, nowMs: UInt64) -> RemoteCommitGatePreview {
+        guard gate.status == "pending" else { return gate }
+        if gate.expiresAtMs == 0 || nowMs >= gate.expiresAtMs {
+            return applyDenied(gate)
+        }
+        return gate
+    }
+
+    static func canApprove(
+        gateID rawID: String,
+        holdMs: Int,
+        in gate: RemoteCommitGatePreview?,
+        nowMs: UInt64
+    ) -> (allowed: Bool, status: String) {
+        guard let gate else { return (false, "no_pending_commit_gate") }
+        guard gate.status == "pending" else { return (false, "commit_gate_not_pending") }
+        guard gate.expiresAtMs > 0 && nowMs < gate.expiresAtMs else {
+            return (false, "commit_gate_expired_denied")
+        }
+        let cleanID = GoalRecipeGuard.sanitizeID(rawID)
+        guard !cleanID.isEmpty, cleanID == gate.gateID else {
+            return (false, "commit_gate_id_mismatch")
+        }
+        guard holdMs >= gate.requiredHoldMs else {
+            return (false, "commit_hold_too_short")
+        }
+        return (true, "commit_gate_approved")
+    }
+
+    static func canDeny(gateID rawID: String, in gate: RemoteCommitGatePreview?) -> (allowed: Bool, status: String) {
+        guard let gate, gate.status == "pending" else {
+            return (false, "no_pending_commit_gate")
+        }
+        let cleanID = GoalRecipeGuard.sanitizeID(rawID)
+        guard cleanID.isEmpty || cleanID == "active" || cleanID == gate.gateID else {
+            return (false, "commit_gate_id_mismatch")
+        }
+        return (true, "commit_gate_denied")
+    }
+
+    static func applyApproved(_ gate: RemoteCommitGatePreview) -> RemoteCommitGatePreview {
+        RemoteCommitGatePreview(
+            gateID: gate.gateID,
+            kind: gate.kind,
+            whoWhere: gate.whoWhere,
+            whatSummary: gate.whatSummary,
+            cannotUndo: gate.cannotUndo,
+            status: "approved",
+            expiresAtMs: gate.expiresAtMs,
+            requiredHoldMs: gate.requiredHoldMs,
+            palette: "pilotSky"
+        )
+    }
+
+    static func applyDenied(_ gate: RemoteCommitGatePreview) -> RemoteCommitGatePreview {
+        RemoteCommitGatePreview(
+            gateID: gate.gateID,
+            kind: gate.kind,
+            whoWhere: gate.whoWhere,
+            whatSummary: gate.whatSummary,
+            cannotUndo: gate.cannotUndo,
+            status: "denied",
+            expiresAtMs: gate.expiresAtMs,
+            requiredHoldMs: gate.requiredHoldMs,
+            palette: "pilotViolet"
+        )
+    }
+}
+
+// MARK: - UF-38 Local-vs-Cloud Speed & Savings Comparison Pill
+
+/// Plain 5th-grade Local-vs-Cloud Speed & Savings Comparison Pill (`UF-38`) comparing
+/// `Local Holo4` (`ms`, `0 cloud tok`, `$0` in `pilotSky`) vs `Cloud` (`ms`, tokens in `pilotViolet`),
+/// zero-token replay count, and 1-tap `Local First` toggle (`set_local_first_mode`).
+struct RemoteLocalVsCloudPill: Codable, Equatable, Sendable {
+    let localLabel: String
+    let localMs: Int
+    let localCloudTokens: UInt64
+    let cloudLabel: String
+    let cloudMs: Int
+    let cloudTokens: UInt64
+    let zeroTokenReplays: Int
+    let localFirstEnabled: Bool
+    let summaryLine: String
+    let palette: String
+
+    var localBarFraction: Double {
+        let peak = Double(max(localMs, cloudMs, 1))
+        guard localMs > 0 else { return 0.12 }
+        return min(1.0, max(0.12, Double(localMs) / peak))
+    }
+
+    var cloudBarFraction: Double {
+        let peak = Double(max(localMs, cloudMs, 1))
+        guard cloudMs > 0 else { return 0.12 }
+        return min(1.0, max(0.12, Double(cloudMs) / peak))
+    }
+
+    var speedBadge: String {
+        if localMs > 0 && cloudMs > localMs {
+            let ratio = Double(cloudMs) / Double(localMs)
+            return String(format: "%.1fx faster | $0", ratio)
+        }
+        return "0 cloud tok | $0"
+    }
+
+    var compactBadge: String {
+        if localFirstEnabled {
+            return localMs > 0 ? "Local First | \(localMs)ms $0" : "Local First | $0"
+        }
+        if localMs > 0 && cloudMs > 0 {
+            return "\(localMs)ms vs \(cloudMs)ms"
+        }
+        return "Cloud + Local"
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case palette
+        case localLabel = "local_label"
+        case localMs = "local_ms"
+        case localCloudTokens = "local_cloud_tokens"
+        case cloudLabel = "cloud_label"
+        case cloudMs = "cloud_ms"
+        case cloudTokens = "cloud_tokens"
+        case zeroTokenReplays = "zero_token_replays"
+        case localFirstEnabled = "local_first_enabled"
+        case summaryLine = "summary_line"
+    }
+}
+
+/// Fail-closed parser & optimistic updater for `UF-38` Local-vs-Cloud Speed & Savings Comparison Pill.
+enum LocalVsCloudPillArbiter {
+    static let maxLabelChars = 32
+    static let maxSummaryChars = 96
+
+    static func clampInt(_ raw: Double, min lo: Int, max hi: Int) -> Int {
+        guard raw.isFinite else { return lo }
+        let clamped = Swift.min(Swift.max(raw, Double(lo)), Double(hi))
+        return Int(clamped.rounded())
+    }
+
+    static func clampUInt64(_ raw: Double, max hi: UInt64) -> UInt64 {
+        guard raw.isFinite, raw > 0 else { return 0 }
+        let bounded = Swift.min(raw.rounded(), Double(hi))
+        return UInt64(bounded)
+    }
+
+    static func plainSummary(
+        localLabel: String,
+        localMs: Int,
+        cloudMs: Int,
+        replays: Int,
+        localFirst: Bool
+    ) -> String {
+        if localFirst {
+            if localMs > 0 && cloudMs > localMs {
+                let ratio = String(format: "%.1fx", Double(cloudMs) / Double(localMs))
+                return "\(localLabel) runs \(ratio) faster at $0 (\(replays) free replays)."
+            }
+            return "Local First on: \(localLabel) runs free at $0 (\(replays) free replays)."
+        }
+        return "Cloud helper active. Tap Local First to keep routine steps at $0."
+    }
+
+    static func parse(_ dict: [String: Any]) -> RemoteLocalVsCloudPill? {
+        let src = (dict["local_vs_cloud"] as? [String: Any])
+            ?? (dict["speed_savings"] as? [String: Any])
+            ?? (dict["local_cloud_comparison"] as? [String: Any])
+            ?? dict
+        let hasSignal = src["local_ms"] != nil
+            || src["cloud_ms"] != nil
+            || src["cloud_tokens"] != nil
+            || src["zero_token_replays"] != nil
+            || src["local_first_enabled"] != nil
+        guard hasSignal else { return nil }
+
+        let rawLocalLabel = (src["local_label"] as? String) ?? "Local Holo4"
+        let scrubbedLocal = ModelEffortSwitcherBroker.scrubLabel(rawLocalLabel, maxChars: maxLabelChars)
+        let localLabel = scrubbedLocal.isEmpty ? "Local Holo4" : scrubbedLocal
+
+        let rawCloudLabel = (src["cloud_label"] as? String) ?? "Cloud"
+        let scrubbedCloud = ModelEffortSwitcherBroker.scrubLabel(rawCloudLabel, maxChars: maxLabelChars)
+        let cloudLabel = scrubbedCloud.isEmpty ? "Cloud" : scrubbedCloud
+
+        let localMs = clampInt((src["local_ms"] as? NSNumber)?.doubleValue ?? 0, min: 0, max: 60_000)
+        let cloudMs = clampInt((src["cloud_ms"] as? NSNumber)?.doubleValue ?? 0, min: 0, max: 60_000)
+        let cloudTok = clampUInt64((src["cloud_tokens"] as? NSNumber)?.doubleValue ?? 0, max: 100_000_000)
+        let replays = clampInt((src["zero_token_replays"] as? NSNumber)?.doubleValue ?? 0, min: 0, max: 100_000)
+        let localFirst = (src["local_first_enabled"] as? Bool) ?? true
+
+        let customSummary = (src["summary_line"] as? String)
+            .map { ModelEffortSwitcherBroker.scrubLabel($0, maxChars: maxSummaryChars) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let summary = customSummary ?? plainSummary(
+            localLabel: localLabel,
+            localMs: localMs,
+            cloudMs: cloudMs,
+            replays: replays,
+            localFirst: localFirst
+        )
+        let palette = localFirst ? "pilotSky" : "pilotViolet"
+        return RemoteLocalVsCloudPill(
+            localLabel: localLabel,
+            localMs: localMs,
+            localCloudTokens: 0,
+            cloudLabel: cloudLabel,
+            cloudMs: cloudMs,
+            cloudTokens: cloudTok,
+            zeroTokenReplays: replays,
+            localFirstEnabled: localFirst,
+            summaryLine: summary,
+            palette: palette
+        )
+    }
+
+    static func applyLocalFirst(_ enabled: Bool, to existing: RemoteLocalVsCloudPill?) -> RemoteLocalVsCloudPill {
+        let localLabel = existing?.localLabel ?? "Local Holo4"
+        let localMs = existing?.localMs ?? 0
+        let cloudLabel = existing?.cloudLabel ?? "Cloud"
+        let cloudMs = existing?.cloudMs ?? 0
+        let cloudTok = existing?.cloudTokens ?? 0
+        let replays = existing?.zeroTokenReplays ?? 0
+        return RemoteLocalVsCloudPill(
+            localLabel: localLabel,
+            localMs: localMs,
+            localCloudTokens: 0,
+            cloudLabel: cloudLabel,
+            cloudMs: cloudMs,
+            cloudTokens: cloudTok,
+            zeroTokenReplays: replays,
+            localFirstEnabled: enabled,
+            summaryLine: plainSummary(
+                localLabel: localLabel,
+                localMs: localMs,
+                cloudMs: cloudMs,
+                replays: replays,
+                localFirst: enabled
+            ),
+            palette: enabled ? "pilotSky" : "pilotViolet"
         )
     }
 }

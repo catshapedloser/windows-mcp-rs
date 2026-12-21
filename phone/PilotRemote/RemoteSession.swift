@@ -670,6 +670,26 @@ import Speech
                 channel?.send(.stop)
             case .holdCommit:
                 channel?.send(.stop)
+            case .privacyWipe:
+                flash("Update Pilot on your Mac to wipe session privacy state.")
+            case .toggleZeroRetention:
+                flash("Update Pilot on your Mac to toggle zero-retention mode.")
+            case .selectModelRoute:
+                flash("Update Pilot on your Mac to switch model routes.")
+            case .setEffortTier:
+                flash("Update Pilot on your Mac to change effort tier.")
+            case .setStreamQuality:
+                flash("Update Pilot on your Mac to change stream quality.")
+            case .pauseScreenStream:
+                closeView(manual:true)
+            case .retryLastStep,.skipBlockedStep:
+                flash("Update Pilot on your Mac for step recovery.")
+            case .approveCommitGate:
+                flash("Update Pilot on your Mac to confirm commit gates.")
+            case .denyCommitGate:
+                channel?.send(.stop)
+            case .setLocalFirstMode:
+                flash("Update Pilot on your Mac to toggle Local First mode.")
             }
         }
         UIImpactFeedbackGenerator(style:.light).impactOccurred()
@@ -822,6 +842,95 @@ import Speech
         sendQuickCommand(.holdCommit)
         flash("Holding Send/Buy until you finish talking")
     }
+    func wipePrivacySession(){
+        guard online else{return}
+        sendQuickCommand(.privacyWipe)
+        flash("Wiping session memory and bumping KV epoch...")
+    }
+    func toggleZeroRetention(_ enabled:Bool){
+        guard online else{return}
+        sendQuickCommand(.toggleZeroRetention(enabled:enabled))
+        flash(enabled ? "Zero-Retention mode on" : "Zero-Retention mode off")
+    }
+    func selectModelRoute(_ routeID:String){
+        guard online else{return}
+        sendQuickCommand(.selectModelRoute(routeID))
+        flash("Switching model route...")
+    }
+    func setEffortTier(_ tier:String){
+        guard online else{return}
+        sendQuickCommand(.setEffortTier(tier))
+        flash("Effort set to \(tier.capitalized)")
+    }
+    func setStreamQuality(_ tier:String){
+        guard online else{return}
+        sendQuickCommand(.setStreamQuality(tier))
+        flash("Stream quality: \(tier.capitalized)")
+    }
+    func toggleScreenStreamPaused(_ paused:Bool){
+        guard online else{return}
+        sendQuickCommand(.pauseScreenStream(paused:paused))
+        if paused{closeView(manual:true)}
+        flash(paused ? "Screen stream paused" : "Resuming screen stream...")
+    }
+    func retryBlockedStep(_ step:RemoteActionTimelineStep){
+        guard online else{return}
+        guard step.canSafeRetry else{
+            flash("This permanent step needs your confirm on Mac.")
+            return
+        }
+        sendQuickCommand(.retryLastStep(stepID:step.stepID))
+        flash("Retrying step...")
+    }
+    func retryBlockedStepByID(_ stepID:String){
+        guard online else{return}
+        let gate=ActionTimelineArbiter.canRetry(stepID:stepID,in:status?.actionTimeline)
+        guard gate.allowed else{
+            flash(gate.status == "commit_retry_blocked" ? "Permanent step cannot auto-retry." : "No blocked step to retry.")
+            return
+        }
+        sendQuickCommand(.retryLastStep(stepID:stepID))
+        flash("Retrying step...")
+    }
+    func skipBlockedStep(_ stepID:String){
+        guard online else{return}
+        sendQuickCommand(.skipBlockedStep(stepID:stepID))
+        flash("Skipping blocked step...")
+    }
+    func approveCommitGate(gateID:String,heldMs:Int){
+        guard online else{return}
+        let nowMs=RemoteQuickSequencer.currentEpochMs()
+        let gate=CommitGatePreviewArbiter.canApprove(
+            gateID:gateID,
+            holdMs:heldMs,
+            in:status?.commitGate,
+            nowMs:nowMs
+        )
+        guard gate.allowed else{
+            if gate.status == "commit_hold_too_short"{
+                flash("Hold the confirm button a bit longer.")
+            }else if gate.status == "commit_gate_expired_denied"{
+                flash("Check timed out and was canceled.")
+            }else{
+                flash("That confirm check is no longer active.")
+            }
+            return
+        }
+        sendQuickCommand(.approveCommitGate(gateID:gateID,holdMs:heldMs))
+        UIImpactFeedbackGenerator(style:.medium).impactOccurred()
+        flash("Confirmed step.")
+    }
+    func denyCommitGate(gateID:String){
+        guard online else{return}
+        sendQuickCommand(.denyCommitGate(gateID:gateID))
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        flash("Canceled step.")
+    }
+    func toggleLocalFirstMode(_ enabled:Bool){
+        guard online else{return}
+        sendQuickCommand(.setLocalFirstMode(enabled:enabled))
+        flash(enabled ? "Local First on ($0 cloud)" : "Cloud helper enabled")
+    }
     /// UF-21 quiet-mode chime pacing on iOS: keeps rapid command chains and quiet mode
     /// silent/light while unconditionally delivering urgent feedback on committing holds or failures.
     @discardableResult
@@ -925,16 +1034,32 @@ import Speech
         let goalDigest=value.goalDigest.map{GoalDigestArbiter.evaluate(digest:$0,focusShield:focusShield,gameShield:gameShield)}
         let changeDiff=value.changeDiff
         let duplexRail=value.duplexVoiceRail
+        let growthCard=value.growthCard
+        let privacyDrawer=value.privacyDrawer
+        let modelSwitcher=value.modelSwitcher
+        let streamHealth=value.streamHealth
+        let actionTimeline=value.actionTimeline
+        let nowMs=RemoteQuickSequencer.currentEpochMs()
+        let commitGate=value.commitGate.map{CommitGatePreviewArbiter.resolveExpiry($0,nowMs:nowMs)}
+        let commitGatePending=commitGate?.isPending(nowMs:nowMs) == true
+        let localVsCloud=value.localVsCloud
         let shieldedNow=(focusShield?.isShielded == true) || (gameShield?.active == true)
         let visibleDigestBadge=(goalDigest != nil && goalDigest?.mutedByShield == false) ? goalDigest?.compactBadge : nil
         let visibleDiffBadge=(!shieldedNow && changeDiff != nil) ? changeDiff?.compactBadge : nil
         let visibleDuplexBadge=(duplexRail != nil && duplexRail?.state != "quiet") ? duplexRail?.compactBadge : nil
-        let shouldShowPill=phase != .ready || (value.goalTotal ?? 0)>0 || (value.fleetWarn ?? 0)>0 || (value.privacyRedactions ?? 0)>0 || (focusShield?.isShielded == true) || voiceLive != nil || (gameShield?.active == true) || visibleDigestBadge != nil || visibleDuplexBadge != nil
+        let visibleGrowthBadge=(!shieldedNow && growthCard != nil) ? growthCard?.compactBadge : nil
+        let visiblePrivacyBadge=privacyDrawer?.compactBadge
+        let visibleModelBadge=(!shieldedNow && modelSwitcher != nil) ? modelSwitcher?.compactBadge : nil
+        let visibleStreamBadge=(!shieldedNow && streamHealth != nil) ? streamHealth?.compactBadge : nil
+        let visibleTimelineBadge=(!shieldedNow && actionTimeline != nil) ? actionTimeline?.compactBadge : nil
+        let visibleLocalVsCloudBadge=(!shieldedNow && localVsCloud != nil) ? localVsCloud?.compactBadge : nil
+        let effectiveUntil:Date?=commitGatePending ? commitGate.map{Date(timeIntervalSince1970:Double($0.expiresAtMs)/1000.0)} : until
+        let shouldShowPill=phase != .ready || (value.goalTotal ?? 0)>0 || (value.fleetWarn ?? 0)>0 || (value.privacyRedactions ?? 0)>0 || (focusShield?.isShielded == true) || voiceLive != nil || (gameShield?.active == true) || visibleDigestBadge != nil || visibleDuplexBadge != nil || (privacyDrawer?.sensitiveActive == true) || (actionTimeline?.blockedStepID != nil) || commitGatePending
         if shouldShowPill{
             HandsPill.shared.updateFromRemote(HandsAttributes.ContentState(
                 phase:phase,
                 line:line,
-                until:until,
+                until:effectiveUntil,
                 step:value.goalStep,
                 total:value.goalTotal,
                 pauseReason:value.pauseReason,
@@ -950,7 +1075,17 @@ import Speech
                 gameShieldBadge:gameShield?.active == true ? gameShield?.compactBadge : nil,
                 goalDigestBadge:visibleDigestBadge,
                 changeDiffBadge:visibleDiffBadge,
-                duplexRailBadge:visibleDuplexBadge
+                duplexRailBadge:visibleDuplexBadge,
+                growthBadge:visibleGrowthBadge,
+                privacyDrawerBadge:visiblePrivacyBadge,
+                modelSwitcherBadge:visibleModelBadge,
+                streamHealthBadge:visibleStreamBadge,
+                actionTimelineBadge:visibleTimelineBadge,
+                commitGateBadge:commitGatePending ? commitGate?.compactBadge : nil,
+                commitGateWho:commitGatePending ? commitGate?.whoWhere : nil,
+                commitGateWhat:commitGatePending ? commitGate?.whatSummary : nil,
+                commitGatePending:commitGatePending ? true : nil,
+                localVsCloudBadge:visibleLocalVsCloudBadge
             ))
         }else{
             HandsPill.shared.updateFromRemote(nil)
@@ -1010,6 +1145,53 @@ import Speech
             info["duplex_rail_label"]=rail.stateLabel
             info["duplex_rail_palette"]=rail.palette
             info["duplex_rail_held"]=rail.committingHeldUntilSpeechEnd
+        }
+        if let growth=growthCard{
+            info["growth_badge"]=growth.compactBadge
+            info["growth_savings_pct"]=growth.tokenSavingsPct
+            info["growth_palette"]=growth.palette
+        }
+        if let priv=privacyDrawer{
+            info["privacy_drawer_badge"]=priv.compactBadge
+            info["privacy_zero_retention"]=priv.zeroRetention
+            info["privacy_kv_epoch"]=Int(priv.kvEpoch)
+            info["privacy_sensitive"]=priv.sensitiveActive
+            info["privacy_palette"]=priv.palette
+        }
+        if let sw=modelSwitcher{
+            info["model_switcher_badge"]=sw.compactBadge
+            info["model_effort_tier"]=sw.effortTier
+            info["model_switcher_palette"]=sw.palette
+        }
+        if let sh=streamHealth{
+            info["stream_health_badge"]=sh.compactBadge
+            info["stream_quality_tier"]=sh.qualityTier
+            info["stream_paused"]=sh.streamPaused
+            info["stream_palette"]=sh.palette
+        }
+        if let tl=actionTimeline{
+            info["timeline_badge"]=tl.compactBadge
+            info["timeline_blocked_id"]=tl.blockedStepID ?? ""
+            info["timeline_blocked_committing"]=tl.blockedIsCommitting
+            info["timeline_palette"]=tl.palette
+        }
+        if let cg=commitGate{
+            info["commit_gate_id"]=cg.gateID
+            info["commit_gate_kind"]=cg.kind
+            info["commit_gate_who"]=cg.whoWhere
+            info["commit_gate_what"]=cg.whatSummary
+            info["commit_gate_status"]=cg.status
+            info["commit_gate_expires_ms"]=NSNumber(value:cg.expiresAtMs)
+            info["commit_gate_hold_ms"]=cg.requiredHoldMs
+            info["commit_gate_badge"]=cg.compactBadge
+        }
+        if let cmp=localVsCloud{
+            info["local_vs_cloud_badge"]=cmp.compactBadge
+            info["local_vs_cloud_local_ms"]=cmp.localMs
+            info["local_vs_cloud_cloud_ms"]=cmp.cloudMs
+            info["local_vs_cloud_replays"]=cmp.zeroTokenReplays
+            info["local_vs_cloud_local_first"]=cmp.localFirstEnabled
+            info["local_vs_cloud_palette"]=cmp.palette
         }
         if let topRecipe=value.pinnedRecipes?.first(where:{!$0.quarantined && $0.slotKinds.isEmpty}){
             info["top_recipe_id"]=topRecipe.recipeID

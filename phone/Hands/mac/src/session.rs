@@ -564,6 +564,33 @@ impl Session {
         self.json("POST", "/assert_screen", body.to_string().as_bytes())
     }
 
+    /// Fail-closed deep-link & public HTTPS launcher (`POST /open_url`).
+    pub fn open_url_bound(&mut self, url: &str, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({ "url": url });
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        self.json("POST", "/open_url", body.to_string().as_bytes())
+    }
+
+    /// Bounded structured list/table row reader (`POST /read_table`) with secure-field masking.
+    pub fn read_table_bound(&mut self, max_rows: u64, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({ "max_rows": max_rows.clamp(1, 100) });
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        self.json("POST", "/read_table", body.to_string().as_bytes())
+    }
+
+    /// Lightweight focused-input probe (`POST /focused_input`) with fail-closed secure masking.
+    pub fn focused_input_bound(&mut self, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({});
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        self.json("POST", "/focused_input", body.to_string().as_bytes())
+    }
+
     /// Bounded desktop-parity `scroll_to` (`POST /scroll_to`): scrolls `down`/`up` with edge-stuck stop.
     pub fn scroll_to(&mut self, text: &str, direction: &str, max_flicks: u64) -> Result<Value, String> {
         let body = json!({
@@ -582,6 +609,91 @@ impl Session {
             "limit": limit.clamp(1, 50),
         });
         self.json("POST", "/find", body.to_string().as_bytes())
+    }
+
+    /// Smart element finder (`POST /find_element`) with optional bounded `auto_scroll` (`0..=5`).
+    pub fn find_element_payload(&mut self, payload: &Value) -> Result<Value, String> {
+        self.json("POST", "/find_element", payload.to_string().as_bytes())
+    }
+
+    /// Precision gesture executor (`POST /gesture`: `double_tap`, `long_press`, `pinch`).
+    pub fn gesture_payload(&mut self, payload: &Value, see: Option<bool>) -> Result<Value, String> {
+        let mut body = payload.clone();
+        if let (Some(s), Some(obj)) = (see, body.as_object_mut()) {
+            obj.insert("see".into(), json!(s));
+        }
+        self.json("POST", "/gesture", body.to_string().as_bytes())
+    }
+
+    /// Queries iOS application lifecycle state (`POST /app_state`).
+    pub fn app_state(&mut self, bundle_id: &str) -> Result<Value, String> {
+        let body = json!({ "bundle_id": bundle_id });
+        self.json("POST", "/app_state", body.to_string().as_bytes())
+    }
+
+    /// Inspects visible system/app alerts & sheets (`POST /read_alerts`).
+    pub fn read_alerts_bound(&mut self, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({});
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        self.json("POST", "/read_alerts", body.to_string().as_bytes())
+    }
+
+    /// Safely dismisses a visible alert by tapping an explicitly named non-destructive button (`POST /dismiss_alert`).
+    pub fn dismiss_alert_bound(&mut self, button: &str, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({ "button": button });
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        self.json("POST", "/dismiss_alert", body.to_string().as_bytes())
+    }
+
+    /// Reads visible semantic controls (`switch`, `slider`, `segmented`, `stepper`) via `POST /read_controls`.
+    pub fn read_controls_bound(&mut self, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({});
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        self.json("POST", "/read_controls", body.to_string().as_bytes())
+    }
+
+    /// Sets a non-sensitive semantic control with readback verification via `POST /set_control`.
+    pub fn set_control_payload(&mut self, payload: &Value) -> Result<Value, String> {
+        self.json("POST", "/set_control", payload.to_string().as_bytes())
+    }
+
+    /// Reads display, safe area, orientation, and live keyboard metrics via `POST /device_metrics`.
+    pub fn device_metrics_bound(&mut self, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({});
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        self.json("POST", "/device_metrics", body.to_string().as_bytes())
+    }
+
+    /// Presses a strictly allowlisted hardware button (`volume_up`, `volume_down`, `home`, `app_switcher`)
+    /// via `POST /press_hardware`.
+    pub fn press_hardware_bound(&mut self, button: &str, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({ "button": button });
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        self.json("POST", "/press_hardware", body.to_string().as_bytes())
+    }
+
+    /// Selects a value on a non-sensitive UIPickerView wheel (`POST /set_picker`) with readback verification.
+    pub fn set_picker_payload(&mut self, payload: &Value) -> Result<Value, String> {
+        self.json("POST", "/set_picker", payload.to_string().as_bytes())
+    }
+
+    /// Extracts visible interactive links, tabs, and navigation targets (`POST /list_links`, `1..=100`).
+    pub fn list_links_bound(&mut self, max_items: u64, frame: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({ "max_items": max_items.clamp(1, 100) });
+        if let Some(f) = frame.filter(|s| !s.is_empty()) {
+            body["frame"] = json!(f);
+        }
+        self.json("POST", "/list_links", body.to_string().as_bytes())
     }
 
     /// Frame-bound `double_tap` (`POST /double_tap`).
@@ -839,6 +951,53 @@ pub fn told(reply: &Value) -> String {
         if !done.is_empty() {
             out.push(format!("done before it: {}", done.join("; ")));
         }
+    } else if let Some(has_focus) = reply["has_focus"].as_bool() {
+        let frame = reply["frame_id"].as_str().or(reply["frame"].as_str()).unwrap_or("");
+        if has_focus {
+            let kind = reply["kind"].as_str().unwrap_or("input");
+            let label = reply["label"].as_str().unwrap_or("");
+            let sec = if reply["is_secure"].as_bool() == Some(true) { " [secure]" } else { "" };
+            let val = reply["value"].as_str().unwrap_or("");
+            let mut line = format!("focused {kind} \"{label}\"{sec} = \"{val}\"");
+            if !frame.is_empty() {
+                line.push_str(&format!(" frame {frame}"));
+            }
+            out.push(line);
+        } else {
+            let mut line = "focused_input: none".to_string();
+            if !frame.is_empty() {
+                line.push_str(&format!(" frame {frame}"));
+            }
+            out.push(line);
+        }
+    } else if let Some(rows) = reply["rows"].as_array() {
+        let count = reply["count"].as_u64().unwrap_or(rows.len() as u64);
+        let masked = reply["masked_secure_fields"].as_u64().unwrap_or(0);
+        let frame = reply["frame_id"].as_str().or(reply["frame"].as_str()).unwrap_or("");
+        let mut header = format!("read_table {count} rows (masked={masked})");
+        if !frame.is_empty() {
+            header.push_str(&format!(" frame {frame}"));
+        }
+        out.push(header);
+        for row in rows.iter().take(40) {
+            let idx = row["row_index"].as_u64().unwrap_or(0);
+            let label = row["label"].as_str().unwrap_or("");
+            let val = row["value"].as_str().unwrap_or("");
+            let sel = if row["selected"].as_bool() == Some(true) { " [selected]" } else { "" };
+            if val.is_empty() {
+                out.push(format!("#{idx} \"{label}\"{sel}"));
+            } else {
+                out.push(format!("#{idx} \"{label}\" = \"{val}\"{sel}"));
+            }
+        }
+    } else if let Some(url) = reply["url"].as_str() {
+        let scheme = reply["scheme"].as_str().unwrap_or("");
+        let frame = reply["frame_id"].as_str().or(reply["frame"].as_str()).unwrap_or("");
+        let mut line = format!("open_url ({scheme}) {url}");
+        if !frame.is_empty() {
+            line.push_str(&format!(" frame {frame}"));
+        }
+        out.push(line);
     } else if let Some(passed) = reply["passed"].as_bool() {
         let checks = reply["checks_run"].as_u64().unwrap_or(0);
         let frame = reply["frame_id"].as_str().or(reply["frame"].as_str()).unwrap_or("");
@@ -871,6 +1030,188 @@ pub fn told(reply: &Value) -> String {
                 line.push_str(&format!(" rect=[{}]", nums.join(",")));
             }
         }
+        if !frame.is_empty() {
+            line.push_str(&format!(" frame {frame}"));
+        }
+        out.push(line);
+    } else if reply["scrolls_performed"].is_u64() && reply["matches"].is_array() {
+        let found_any = reply["found"].as_bool() == Some(true);
+        let scrolls = reply["scrolls_performed"].as_u64().unwrap_or(0);
+        let count = reply["count"].as_u64().unwrap_or(0);
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let mut header = if found_any {
+            format!("find_element found {count} match(es) after {scrolls} scroll(s)")
+        } else {
+            let reason = reply["stopped_reason"].as_str().unwrap_or("not_found");
+            format!("find_element 0 matches after {scrolls} scroll(s) ({reason})")
+        };
+        if !frame.is_empty() {
+            header.push_str(&format!(" frame {frame}"));
+        }
+        out.push(header);
+        if let Some(matches) = reply["matches"].as_array() {
+            for m in matches {
+                if let Some(line) = m["line"].as_str() {
+                    out.push(line.to_string());
+                }
+            }
+        }
+    } else if let Some(gesture) = reply["gesture"].as_str() {
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let mut line = format!("gesture {gesture}");
+        if let Some(pt) = reply["point"].as_array() {
+            if pt.len() == 2 {
+                if let (Some(x), Some(y)) = (pt[0].as_i64(), pt[1].as_i64()) {
+                    line.push_str(&format!(" at {x},{y}"));
+                }
+            }
+        }
+        if let Some(dur) = reply["duration_ms"].as_u64() {
+            line.push_str(&format!(" ({dur} ms)"));
+        }
+        if let Some(scale) = reply["scale"].as_f64() {
+            line.push_str(&format!(" (scale {scale:.2})"));
+        }
+        if !frame.is_empty() {
+            line.push_str(&format!(" frame {frame}"));
+        }
+        out.push(line);
+    } else if let (Some(bid), Some(state)) = (reply["bundle_id"].as_str(), reply["state"].as_str()) {
+        let active = reply["active_bundle_id"].as_str().unwrap_or("");
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let mut line = format!("app_state {bid}: {state}");
+        if !active.is_empty() {
+            line.push_str(&format!(" (active={active})"));
+        }
+        if !frame.is_empty() {
+            line.push_str(&format!(" frame {frame}"));
+        }
+        out.push(line);
+    } else if reply["has_alert"].is_boolean() {
+        let has = reply["has_alert"].as_bool().unwrap_or(false);
+        let frame = reply["frame"].as_str().unwrap_or("");
+        if has {
+            let title = reply["title"].as_str().unwrap_or("");
+            let msg = reply["message"].as_str().unwrap_or("");
+            let src = reply["source"].as_str().unwrap_or("app");
+            let btns: Vec<String> = reply["buttons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|b| {
+                    let lbl = b["label"].as_str().unwrap_or("");
+                    if b["is_destructive"].as_bool() == Some(true) {
+                        format!("\"{lbl}\"[destructive]")
+                    } else {
+                        format!("\"{lbl}\"")
+                    }
+                })
+                .collect();
+            let mut line = format!("alert ({src}) \"{title}\" buttons=[{}]", btns.join(", "));
+            if !frame.is_empty() {
+                line.push_str(&format!(" frame {frame}"));
+            }
+            out.push(line);
+            if !msg.is_empty() {
+                out.push(msg.to_string());
+            }
+        } else {
+            let mut line = "no alert visible".to_string();
+            if !frame.is_empty() {
+                line.push_str(&format!(" frame {frame}"));
+            }
+            out.push(line);
+        }
+    } else if reply["dismissed"].is_boolean() {
+        let dismissed = reply["dismissed"].as_bool().unwrap_or(false);
+        let btn = reply["button"].as_str().unwrap_or("");
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let mut line = if dismissed {
+            format!("dismiss_alert tapped \"{btn}\"")
+        } else {
+            format!("dismiss_alert tapped \"{btn}\" (still visible)")
+        };
+        if !frame.is_empty() {
+            line.push_str(&format!(" frame {frame}"));
+        }
+        out.push(line);
+    } else if let Some(controls) = reply["controls"].as_array() {
+        let count = reply["count"].as_u64().unwrap_or(controls.len() as u64);
+        let sens = reply["sensitive_count"].as_u64().unwrap_or(0);
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let mut header = format!("read_controls {count} controls (sensitive={sens})");
+        if !frame.is_empty() {
+            header.push_str(&format!(" frame {frame}"));
+        }
+        out.push(header);
+        for c in controls.iter().take(25) {
+            let eid = c["element_id"].as_i64().unwrap_or(0);
+            let kind = c["kind"].as_str().unwrap_or("control");
+            let label = c["label"].as_str().unwrap_or("");
+            let val = c["value"].as_str().unwrap_or("");
+            let tag = if c["is_sensitive"].as_bool() == Some(true) { " [sensitive]" } else { "" };
+            out.push(format!("- [id:{eid}] {kind} \"{label}\" = \"{val}\"{tag}"));
+        }
+    } else if reply["screen_width_pt"].is_number() && reply["screen_height_pt"].is_number() {
+        let w = reply["screen_width_pt"].as_f64().unwrap_or(0.0);
+        let h = reply["screen_height_pt"].as_f64().unwrap_or(0.0);
+        let scale = reply["scale"].as_f64().unwrap_or(1.0);
+        let orient = reply["orientation"].as_str().unwrap_or("portrait");
+        let top = reply["safe_top_pt"].as_f64().unwrap_or(0.0);
+        let bot = reply["safe_bottom_pt"].as_f64().unwrap_or(0.0);
+        let kb = reply["keyboard_visible"].as_bool().unwrap_or(false);
+        let kb_h = reply["keyboard_height_pt"].as_f64().unwrap_or(0.0);
+        let bid = reply["active_bundle_id"].as_str().unwrap_or("");
+        let frame = reply["frame_id"].as_str().or(reply["frame"].as_str()).unwrap_or("");
+        let kb_str = if kb { format!("kb={kb_h:.0}pt") } else { "kb=hidden".to_string() };
+        let mut line = format!("device_metrics {w:.0}x{h:.0}pt @{scale:.0}x {orient} safe={top:.0}/{bot:.0}pt {kb_str} app={bid}");
+        if !frame.is_empty() {
+            line.push_str(&format!(" frame {frame}"));
+        }
+        out.push(line);
+    } else if let Some(hw_btn) = reply["button"].as_str().filter(|_| reply["active_bundle_id"].is_string() && !reply["dismissed"].is_boolean()) {
+        let active = reply["active_bundle_id"].as_str().unwrap_or("");
+        let frame = reply["frame_id"].as_str().or(reply["frame"].as_str()).unwrap_or("");
+        let mut line = format!("press_hardware {hw_btn} active={active}");
+        if !frame.is_empty() {
+            line.push_str(&format!(" frame {frame}"));
+        }
+        out.push(line);
+    } else if reply["wheel_index"].is_u64() && reply["after_value"].is_string() {
+        let idx = reply["wheel_index"].as_u64().unwrap_or(0);
+        let label = reply["label"].as_str().unwrap_or("Picker");
+        let before = reply["before_value"].as_str().unwrap_or("");
+        let after = reply["after_value"].as_str().unwrap_or("");
+        let frame = reply["frame_id"].as_str().or(reply["frame"].as_str()).unwrap_or("");
+        let mut line = format!("set_picker [{idx}] \"{label}\": \"{before}\" -> \"{after}\"");
+        if !frame.is_empty() {
+            line.push_str(&format!(" frame {frame}"));
+        }
+        out.push(line);
+    } else if reply["items"].as_array().is_some() && reply["flicks"].is_null() {
+        let items = reply["items"].as_array().unwrap();
+        let count = reply["count"].as_u64().unwrap_or(items.len() as u64);
+        let masked = reply["masked_secure_fields"].as_u64().unwrap_or(0);
+        let frame = reply["frame_id"].as_str().or(reply["frame"].as_str()).unwrap_or("");
+        let mut header = format!("list_links {count} items (masked={masked})");
+        if !frame.is_empty() {
+            header.push_str(&format!(" frame {frame}"));
+        }
+        out.push(header);
+        for item in items.iter().take(30) {
+            let eid = item["element_id"].as_i64().unwrap_or(0);
+            let role = item["role"].as_str().unwrap_or("link");
+            let label = item["label"].as_str().unwrap_or("");
+            let sel = if item["selected"].as_bool() == Some(true) { " [selected]" } else { "" };
+            out.push(format!("- [id:{eid}] {role} \"{label}\"{sel}"));
+        }
+    } else if reply["after_value"].is_string() && reply["kind"].is_string() {
+        let kind = reply["kind"].as_str().unwrap_or("control");
+        let label = reply["label"].as_str().unwrap_or("");
+        let before = reply["before_value"].as_str().unwrap_or("");
+        let after = reply["after_value"].as_str().unwrap_or("");
+        let frame = reply["frame"].as_str().unwrap_or("");
+        let mut line = format!("set_control {kind} \"{label}\": \"{before}\" -> \"{after}\"");
         if !frame.is_empty() {
             line.push_str(&format!(" frame {frame}"));
         }
@@ -1104,6 +1445,56 @@ mod tests {
         assert_eq!(told(&assert_ok), "assert_screen PASS (3 checks) frame 6708e328");
         let assert_fail = json!({"ok": true, "passed": false, "checks_run": 2, "failed_checks": ["missing must_contain: \"Done\""], "frame_id": "6708e328"});
         assert_eq!(told(&assert_fail), "assert_screen FAIL (1): missing must_contain: \"Done\" frame 6708e328");
+        let url_ok = json!({"ok": true, "url": "https://example.com/", "scheme": "https", "frame_id": "46f6f123"});
+        assert_eq!(told(&url_ok), "open_url (https) https://example.com/ frame 46f6f123");
+        let table_ok = json!({
+            "ok": true, "count": 2, "masked_secure_fields": 1, "frame_id": "6708e328",
+            "rows": [
+                {"row_index": 0, "label": "Next", "value": "", "selected": false},
+                {"row_index": 1, "label": "Test Password", "value": "[masked]", "selected": false, "secure": true}
+            ]
+        });
+        assert_eq!(
+            told(&table_ok),
+            "read_table 2 rows (masked=1) frame 6708e328\n#0 \"Next\"\n#1 \"Test Password\" = \"[masked]\""
+        );
+        let focus_sec = json!({
+            "ok": true, "has_focus": true, "kind": "securefield", "label": "Test Password",
+            "is_secure": true, "value": "[masked]", "frame_id": "6708e328"
+        });
+        assert_eq!(told(&focus_sec), "focused securefield \"Test Password\" [secure] = \"[masked]\" frame 6708e328");
+        let focus_none = json!({"ok": true, "has_focus": false, "frame_id": "6708e328"});
+        assert_eq!(told(&focus_none), "focused_input: none frame 6708e328");
+        let metrics_ok = json!({
+            "ok": true, "screen_width_pt": 402.0, "screen_height_pt": 874.0, "scale": 3.0,
+            "orientation": "portrait", "safe_top_pt": 62.0, "safe_bottom_pt": 34.0,
+            "keyboard_visible": true, "keyboard_height_pt": 336.0,
+            "active_bundle_id": "app.example.Test", "frame_id": "6708e328"
+        });
+        assert_eq!(
+            told(&metrics_ok),
+            "device_metrics 402x874pt @3x portrait safe=62/34pt kb=336pt app=app.example.Test frame 6708e328"
+        );
+        let hw_ok = json!({
+            "ok": true, "button": "home", "active_bundle_id": "com.apple.springboard", "frame_id": "46f6f123"
+        });
+        assert_eq!(told(&hw_ok), "press_hardware home active=com.apple.springboard frame 46f6f123");
+        let picker_ok = json!({
+            "ok": true, "wheel_index": 0, "label": "Speed Mode",
+            "before_value": "Balanced", "after_value": "Fast", "frame_id": "6708e328"
+        });
+        assert_eq!(told(&picker_ok), "set_picker [0] \"Speed Mode\": \"Balanced\" -> \"Fast\" frame 6708e328");
+        let links_ok = json!({
+            "ok": true, "count": 2, "masked_secure_fields": 1, "frame_id": "6708e328",
+            "items": [
+                {"element_id": 2, "role": "tab", "label": "Home", "enabled": true, "selected": true},
+                {"element_id": 5, "role": "link", "label": "Help Docs", "enabled": true, "selected": false}
+            ]
+        });
+        assert_eq!(
+            told(&links_ok),
+            "list_links 2 items (masked=1) frame 6708e328\n- [id:2] tab \"Home\" [selected]\n- [id:5] link \"Help Docs\""
+        );
     }
 
     #[test]

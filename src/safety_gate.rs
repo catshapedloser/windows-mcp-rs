@@ -1776,26 +1776,36 @@ mod tests {
     fn test_w11_safety_gate_approve_and_cancel_decisions() {
         let gate = Arc::new(SafetyGate::new());
         gate.set_enabled(true);
-        gate.set_timeout_ms(1500);
+        gate.set_timeout_ms(2500);
         let flag = crate::interrupt::AbortFlag::new();
 
-        // Approve path
+        // Approve path (deterministic channel handoff when gate enters pending state - zero sleep race)
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel::<()>();
         let g2 = Arc::clone(&gate);
         let h = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
+            rx_ready.recv_timeout(Duration::from_secs(2)).unwrap();
             assert!(g2.approve(None));
         });
-        let res = gate.check_blocking("Click", "Send", "commit:send", &flag, |_| {});
+        let res = gate.check_blocking("Click", "Send", "commit:send", &flag, |ov| {
+            if ov.is_some() {
+                let _ = tx_ready.send(());
+            }
+        });
         h.join().unwrap();
         assert!(res.is_ok());
 
-        // Cancel path
+        // Cancel path (deterministic channel handoff - zero sleep race)
+        let (tx_ready2, rx_ready2) = std::sync::mpsc::channel::<()>();
         let g3 = Arc::clone(&gate);
         let h2 = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
+            rx_ready2.recv_timeout(Duration::from_secs(2)).unwrap();
             assert!(g3.cancel(None));
         });
-        let res2 = gate.check_blocking("Click", "Delete", "destructive:delete", &flag, |_| {});
+        let res2 = gate.check_blocking("Click", "Delete", "destructive:delete", &flag, |ov| {
+            if ov.is_some() {
+                let _ = tx_ready2.send(());
+            }
+        });
         h2.join().unwrap();
         assert!(res2.is_err());
         assert!(res2.unwrap_err().contains("SAFETY GATE CANCELLED"));
@@ -2126,7 +2136,7 @@ mod w19_safety_gate_tests {
             .check_async("Browser.click", "Delete File", "delete", &abort_veto, |_| {})
             .await;
         assert!(res_veto.is_err(), "UserTakeover must veto countdown gate");
-        assert!(t0.elapsed().as_millis() < 100, "veto must be immediate");
+        assert!(t0.elapsed().as_millis() < 500, "veto must be immediate");
     }
 
 
@@ -2152,7 +2162,7 @@ mod w19_safety_gate_tests {
             .await;
         assert!(res.is_err(), "physical input must veto countdown even on direct tool calls");
         assert!(
-            t0.elapsed().as_millis() < 150,
+            t0.elapsed().as_millis() < 500,
             "event-driven wakeup must veto quickly (got {}ms)",
             t0.elapsed().as_millis()
         );

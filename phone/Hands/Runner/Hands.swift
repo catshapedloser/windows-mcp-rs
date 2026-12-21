@@ -134,8 +134,8 @@ final class Hands: XCTestCase {
                 }
             case ("POST", "/batch"):
                 guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
-                      let steps = body["steps"] as? [[String: Any]], !steps.isEmpty, steps.count <= 24 else {
-                    return .json(["ok": false, "error": "send {\"steps\": [{...}]} (1..24 steps)"], status: 400)
+                      let steps = body["steps"] as? [[String: Any]], !steps.isEmpty, steps.count <= 16 else {
+                    return .json(["ok": false, "error": "send {\"steps\": [{...}]} (1..16 steps)"], status: 400)
                 }
                 return server.onMain {
                     if self.halted {
@@ -632,6 +632,498 @@ final class Hands: XCTestCase {
                             mustContain: mustContain,
                             mustNotContain: mustNotContain,
                             expectedApp: expectedApp
+                        )
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/open_url"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                      let rawURL = body["url"] as? String,
+                      !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .json(["ok": false, "stopped_reason": "unsafe_url", "error": "send {\"url\": \"https://...\", \"frame\": \"...\"}"], status: 400)
+                }
+                guard Acts.validateSafeOpenURL(rawURL) != nil else {
+                    return .json(["ok": false, "stopped_reason": "unsafe_url", "error": "open_url rejected unsafe scheme or private/loopback/metadata host"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json(["ok": false, "stopped_reason": "stopped", "error": "Nothing ran: \(Self.stopped)"])
+                    }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.openUrlAction(url: rawURL, frame: body["frame"] as? String)
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/read_table"):
+                let body: [String: Any]
+                if request.body.isEmpty {
+                    body = [:]
+                } else if let parsed = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                    body = parsed
+                } else {
+                    return .json(["ok": false, "error": "send {\"max_rows\": 50, \"frame\": \"...\"}"], status: 400)
+                }
+                let maxRows = (body["max_rows"] as? NSNumber)?.intValue
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "rows": [[String: Any]](),
+                            "count": 0,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    return self.guarded {
+                        var reply = try self.acts.readTableAction(maxRows: maxRows, frame: body["frame"] as? String)
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/focused_input"):
+                let body: [String: Any]
+                if request.body.isEmpty {
+                    body = [:]
+                } else if let parsed = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                    body = parsed
+                } else {
+                    return .json(["ok": false, "error": "send {\"frame\": \"...\"}"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "has_focus": false,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    return self.guarded {
+                        var reply = try self.acts.focusedInputAction(frame: body["frame"] as? String)
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/find_element"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
+                    return .json(["ok": false, "error": "send {\"query\": \"...\", \"role\": \"...\", \"identifier\": \"...\", \"auto_scroll\": 0..5}"], status: 400)
+                }
+                let query = body["query"] as? String
+                let role = body["role"] as? String
+                let identifier = body["identifier"] as? String
+                let hasSelector = !(query?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                    || !(role?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                    || !(identifier?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                guard hasSelector else {
+                    return .json(["ok": false, "error": "find_element needs query, role, or identifier"], status: 400)
+                }
+                let autoScroll = (body["auto_scroll"] as? NSNumber)?.intValue
+                if let a = autoScroll, a < 0 || a > 5 {
+                    return .json(["ok": false, "error": "find_element auto_scroll must be 0..5"], status: 400)
+                }
+                let maxMatches = (body["max_matches"] as? NSNumber)?.intValue
+                let dir = body["direction"] as? String
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "found": false,
+                            "matches": [[String: Any]](),
+                            "count": 0,
+                            "scrolls_performed": 0,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        var reply = try self.acts.findElementAction(
+                            query: query,
+                            role: role,
+                            identifier: identifier,
+                            autoScroll: autoScroll,
+                            direction: dir,
+                            maxMatches: maxMatches,
+                            frame: body["frame"] as? String
+                        )
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/gesture"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                      let gesture = body["gesture"] as? String else {
+                    return .json(["ok": false, "stopped_reason": "invalid_gesture", "error": "send {\"gesture\": \"double_tap\"|\"long_press\"|\"pinch\", \"element_id\": 12 | \"x\": 100, \"y\": 200}"], status: 400)
+                }
+                let norm = gesture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard ["double_tap", "long_press", "pinch"].contains(norm) else {
+                    return .json(["ok": false, "stopped_reason": "invalid_gesture", "error": "gesture must be double_tap, long_press, or pinch"], status: 400)
+                }
+                let durationMs = (body["duration_ms"] as? NSNumber)?.intValue
+                if norm == "long_press", let d = durationMs, (d < 200 || d > 3_000) {
+                    return .json(["ok": false, "stopped_reason": "invalid_params", "error": "long_press duration_ms must be 200..3000"], status: 400)
+                }
+                let scale = (body["scale"] as? NSNumber)?.doubleValue
+                if norm == "pinch", let s = scale, (!s.isFinite || s < 0.25 || s > 4.0) {
+                    return .json(["ok": false, "stopped_reason": "invalid_params", "error": "pinch scale must be 0.25..4.0"], status: 400)
+                }
+                let elementID = (body["element_id"] as? NSNumber)?.intValue
+                let target = body["target"] as? String
+                let x = (body["x"] as? NSNumber)?.intValue
+                let y = (body["y"] as? NSNumber)?.intValue
+                let hasTarget = elementID != nil || !(target?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) || (x != nil && y != nil)
+                guard norm == "pinch" || hasTarget else {
+                    return .json(["ok": false, "stopped_reason": "invalid_params", "error": "\(norm) needs element_id, target, or x/y"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "gesture": norm,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.gestureAction(
+                            gesture: norm,
+                            elementID: elementID,
+                            target: target,
+                            x: x,
+                            y: y,
+                            durationMs: durationMs,
+                            scale: scale,
+                            frame: body["frame"] as? String
+                        )
+                        if body["see"] as? Bool == true, let picture = self.acts.seen() { reply["see"] = picture }
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/app_state"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                      let rawBundleID = body["bundle_id"] as? String,
+                      !rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .json(["ok": false, "stopped_reason": "invalid_bundle_id", "error": "send {\"bundle_id\": \"com.example.App\"}"], status: 400)
+                }
+                let cleanBundle = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard Acts.isValidReverseDNSBundleID(cleanBundle) else {
+                    return .json(["ok": false, "stopped_reason": "invalid_bundle_id", "error": "app_state rejected invalid reverse-DNS bundle_id"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "bundle_id": cleanBundle,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    return self.guarded {
+                        var reply = try self.acts.appStateAction(bundleID: cleanBundle)
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/read_alerts"):
+                let body: [String: Any]
+                if request.body.isEmpty {
+                    body = [:]
+                } else if let parsed = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                    body = parsed
+                } else {
+                    return .json(["ok": false, "error": "send {\"frame\": \"...\"}"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "has_alert": false,
+                            "buttons": [[String: Any]](),
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    return self.guarded {
+                        var reply = try self.acts.readAlertsAction(frame: body["frame"] as? String)
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/dismiss_alert"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                      let rawButton = (body["button"] as? String) ?? (body["label"] as? String),
+                      !rawButton.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .json(["ok": false, "dismissed": false, "stopped_reason": "invalid_params", "error": "send {\"button\": \"Keep Draft\", \"frame\": \"...\"}"], status: 400)
+                }
+                let button = rawButton.trimmingCharacters(in: .whitespacesAndNewlines)
+                if Acts.isDestructiveAlertButton(button) {
+                    return .json([
+                        "ok": false,
+                        "dismissed": false,
+                        "button": String(button.prefix(80)),
+                        "stopped_reason": "destructive_alert_blocked",
+                        "error": "dismiss_alert refused destructive button",
+                    ], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "dismissed": false,
+                            "button": String(button.prefix(80)),
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.dismissAlertAction(button: button, frame: body["frame"] as? String)
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/read_controls"):
+                let body: [String: Any]
+                if request.body.isEmpty {
+                    body = [:]
+                } else if let parsed = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                    body = parsed
+                } else {
+                    return .json(["ok": false, "error": "send {\"frame\": \"...\"}"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "controls": [[String: Any]](),
+                            "count": 0,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    return self.guarded {
+                        var reply = try self.acts.readControlsAction(frame: body["frame"] as? String)
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/set_control"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] else {
+                    return .json(["ok": false, "stopped_reason": "invalid_params", "error": "send {\"element_id\": 5 | \"target\": \"Dark Mode\", \"value\": \"on\" | 0.5 | \"Crisp\" | \"action\": \"increment\"}"], status: 400)
+                }
+                let elementID = (body["element_id"] as? NSNumber)?.intValue
+                let target = body["target"] as? String
+                guard elementID != nil || !(target?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) else {
+                    return .json(["ok": false, "stopped_reason": "invalid_params", "error": "set_control needs element_id or target"], status: 400)
+                }
+                if let t = target, Acts.isSensitiveControlLabel(t) {
+                    return .json([
+                        "ok": false,
+                        "stopped_reason": "sensitive_control_blocked",
+                        "error": "set_control refused sensitive control",
+                    ], status: 400)
+                }
+                if let num = body["value"] as? NSNumber,
+                   CFGetTypeID(num) != CFBooleanGetTypeID() {
+                    let d = num.doubleValue
+                    if !d.isFinite || d < 0.0 || d > 1.0 {
+                        return .json(["ok": false, "stopped_reason": "invalid_params", "error": "slider value must be in 0.0..1.0"], status: 400)
+                    }
+                }
+                let rawVal = body["value"]
+                let stepAct = body["control_action"] as? String ?? body["stepper_action"] as? String
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.setControlAction(
+                            elementID: elementID,
+                            target: target,
+                            rawValue: rawVal,
+                            stepperAction: stepAct,
+                            frame: body["frame"] as? String
+                        )
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/device_metrics"):
+                let body: [String: Any]
+                if request.body.isEmpty {
+                    body = [:]
+                } else if let parsed = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                    body = parsed
+                } else {
+                    return .json(["ok": false, "error": "send {\"frame\": \"...\"}"], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    return self.guarded {
+                        var reply = try self.acts.deviceMetricsAction(frame: body["frame"] as? String)
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/press_hardware"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                      let rawButton = (body["button"] as? String) ?? (body["hardware_button"] as? String),
+                      !rawButton.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .json([
+                        "ok": false,
+                        "stopped_reason": "unsafe_hardware_blocked",
+                        "error": "send {\"button\": \"volume_up\"|\"volume_down\"|\"home\"|\"app_switcher\", \"frame\": \"...\"}",
+                    ], status: 400)
+                }
+                guard let allowedButton = Acts.normalizeAllowedHardwareButton(rawButton) else {
+                    return .json([
+                        "ok": false,
+                        "button": String(rawButton.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(40)),
+                        "stopped_reason": "unsafe_hardware_blocked",
+                        "error": "press_hardware refused unsafe or disallowed hardware button",
+                    ], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "button": allowedButton,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.pressHardwareAction(
+                            button: allowedButton,
+                            frame: body["frame"] as? String
+                        )
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/set_picker"):
+                guard let body = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
+                      let rawVal = body["value"] as? String,
+                      !rawVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return .json([
+                        "ok": false,
+                        "stopped_reason": "invalid_params",
+                        "error": "send {\"value\": \"Crisp\", \"wheel_index\": 0, \"target\": \"...\", \"frame\": \"...\"}",
+                    ], status: 400)
+                }
+                let target = body["target"] as? String
+                if let t = target, Acts.isSensitivePickerLabel(t) {
+                    return .json([
+                        "ok": false,
+                        "stopped_reason": "sensitive_control_blocked",
+                        "error": "set_picker refused sensitive picker target",
+                    ], status: 400)
+                }
+                let wheelIndex = (body["wheel_index"] as? NSNumber)?.intValue
+                if let idx = wheelIndex, (idx < 0 || idx > 8) {
+                    return .json([
+                        "ok": false,
+                        "stopped_reason": "invalid_params",
+                        "error": "set_picker wheel_index must be 0..8",
+                    ], status: 400)
+                }
+                let elementID = (body["element_id"] as? NSNumber)?.intValue
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    defer { Pill.say(self.halted ? "stopped" : "ready") }
+                    return self.guarded {
+                        Trace.shared.forget()
+                        var reply = try self.acts.setPickerAction(
+                            value: rawVal,
+                            wheelIndex: wheelIndex,
+                            elementID: elementID,
+                            target: target,
+                            frame: body["frame"] as? String
+                        )
+                        if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
+                        if let id = body["id"] { reply["id"] = id }
+                        return reply
+                    }
+                }
+            case ("POST", "/list_links"):
+                let body: [String: Any]
+                if request.body.isEmpty {
+                    body = [:]
+                } else if let parsed = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any] {
+                    body = parsed
+                } else {
+                    return .json(["ok": false, "error": "send {\"max_items\": 50, \"frame\": \"...\"}"], status: 400)
+                }
+                let maxItems = (body["max_items"] as? NSNumber)?.intValue
+                if let m = maxItems, (m < 1 || m > 100) {
+                    return .json([
+                        "ok": false,
+                        "stopped_reason": "invalid_params",
+                        "error": "list_links max_items must be 1..100",
+                    ], status: 400)
+                }
+                return server.onMain {
+                    if self.halted {
+                        return .json([
+                            "ok": false,
+                            "items": [[String: Any]](),
+                            "count": 0,
+                            "stopped_reason": "stopped",
+                            "error": "Nothing ran: \(Self.stopped)",
+                        ])
+                    }
+                    self.stopAsked = false
+                    return self.guarded {
+                        var reply = try self.acts.listLinksAction(
+                            maxItems: maxItems,
+                            frame: body["frame"] as? String
                         )
                         if let id = body["id"] { reply["id"] = id }
                         return reply

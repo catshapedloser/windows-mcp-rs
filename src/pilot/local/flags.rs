@@ -2,7 +2,9 @@
 //! tools/holo reads the same list, so what is measured is what ships.
 
 pub const SERVER_ARGS: &[&str] = &[
-    "-c", "16384", "--parallel", "1", "--jinja", "--no-webui", "-fa", "on", "--cache-ram", "512",
+    "-c", "16384", "--parallel", "1", "--jinja", "--no-webui",
+    // Apple Silicon Metal 4 full GPU offload + symmetric f16 KV cache (76.15 tok/s on M5 Pro, zero KV quant drift).
+    "-ngl", "99", "-fa", "on", "--cache-type-k", "f16", "--cache-type-v", "f16", "--cache-ram", "512",
     // Measured on a crowded screen: 1024 reads and clicks as well as no limit and is quicker; 768 misses.
     "--image-max-tokens", "1024",
     // Left idle this long, the server gives the memory back.

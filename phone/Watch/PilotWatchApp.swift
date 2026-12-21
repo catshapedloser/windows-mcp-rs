@@ -19,10 +19,109 @@ private enum WristTone {
 
 struct Wrist: View {
     @ObservedObject var link: PhoneLink
+    @State private var commitHoldStart: Date? = nil
+    @State private var commitApprovedID: String = ""
 
     var body: some View {
         ScrollView {
             VStack(spacing: 8) {
+                if !link.commitGateID.isEmpty && link.commitGateStatus == "pending" {
+                    TimelineView(.periodic(from: .now, by: 0.1)) { context in
+                        let nowMs = UInt64(max(0, context.date.timeIntervalSince1970 * 1000.0))
+                        let active = link.commitGateExpiresMs > 0 && nowMs < link.commitGateExpiresMs
+                        let remSec = active ? max(1, Int((link.commitGateExpiresMs - nowMs + 999) / 1000)) : 0
+                        let elapsedMs = (active && commitHoldStart != nil)
+                            ? max(0, Int(context.date.timeIntervalSince(commitHoldStart!) * 1000.0))
+                            : 0
+                        let reqMs = max(800, link.commitGateHoldMs)
+                        let pct = min(1.0, Double(elapsedMs) / Double(reqMs))
+
+                        VStack(spacing: 4) {
+                            Text("Can't undo")
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .foregroundStyle(WristTone.paper)
+                                .background(WristTone.petal, in: Capsule())
+                            if !link.commitGateWho.isEmpty {
+                                Text(link.commitGateWho)
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Color.white)
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(1)
+                            }
+                            if !link.commitGateWhat.isEmpty {
+                                Text(link.commitGateWhat)
+                                    .font(.caption2)
+                                    .foregroundStyle(WristTone.muted)
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(2)
+                            }
+                            if active {
+                                Text("Cancels in \(remSec)s")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(WristTone.lilac)
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(WristTone.sky.opacity(0.24))
+                                    GeometryReader { geo in
+                                        Capsule()
+                                            .fill(WristTone.sky)
+                                            .frame(width: geo.size.width * CGFloat(pct))
+                                    }
+                                    Text(commitHoldStart == nil ? "Hold to Confirm" : "Holding...")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(pct > 0.45 ? WristTone.paper : WristTone.sky)
+                                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                }
+                                .frame(height: 30)
+                                .contentShape(Capsule())
+                                .gesture(
+                                    DragGesture(minimumDistance: 0)
+                                        .onChanged { _ in
+                                            guard active, commitApprovedID != link.commitGateID else { return }
+                                            if commitHoldStart == nil { commitHoldStart = Date() }
+                                            let held = Int(Date().timeIntervalSince(commitHoldStart ?? Date()) * 1000.0)
+                                            if held >= reqMs {
+                                                commitApprovedID = link.commitGateID
+                                                commitHoldStart = nil
+                                                link.approveCommitGate(heldMs: held)
+                                            }
+                                        }
+                                        .onEnded { _ in
+                                            if let start = commitHoldStart {
+                                                let held = Int(Date().timeIntervalSince(start) * 1000.0)
+                                                commitHoldStart = nil
+                                                if held >= reqMs && active && commitApprovedID != link.commitGateID {
+                                                    commitApprovedID = link.commitGateID
+                                                    link.approveCommitGate(heldMs: held)
+                                                }
+                                            }
+                                        }
+                                )
+                                .onChange(of: elapsedMs) { _, cur in
+                                    guard active, commitHoldStart != nil, commitApprovedID != link.commitGateID else { return }
+                                    if cur >= reqMs {
+                                        commitApprovedID = link.commitGateID
+                                        commitHoldStart = nil
+                                        link.approveCommitGate(heldMs: cur)
+                                    }
+                                }
+                                Button("Cancel") {
+                                    commitHoldStart = nil
+                                    link.denyCommitGate()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(WristTone.petal)
+                                .foregroundStyle(WristTone.paper)
+                            } else {
+                                Text("Timed out (canceled)")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(WristTone.lilac)
+                            }
+                        }
+                        .padding(6)
+                        .background(WristTone.petal.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                }
                 Text(link.headerTitle)
                     .font(.headline)
                     .foregroundStyle(link.stopped || link.paused ? WristTone.petal : Color.white)
@@ -152,6 +251,135 @@ struct Wrist: View {
                         .multilineTextAlignment(.center)
                         .lineLimit(1)
                 }
+                if !link.growthBadge.isEmpty {
+                    let gColor = link.growthPalette == "pilotViolet" ? WristTone.lilac : WristTone.sky
+                    VStack(spacing: 3) {
+                        Text(link.growthBadge)
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(gColor)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(1)
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(WristTone.muted.opacity(0.25))
+                                Capsule()
+                                    .fill(LinearGradient(colors: [WristTone.sky, WristTone.lilac], startPoint: .leading, endPoint: .trailing))
+                                    .frame(width: max(6, geo.size.width * CGFloat(min(max(link.growthSavingsPct, 0), 100)) / 100.0))
+                            }
+                        }
+                        .frame(height: 5)
+                    }
+                }
+                if !link.privacyDrawerBadge.isEmpty {
+                    let pColor = link.privacyPalette == "pilotRose" ? WristTone.petal : (link.privacyPalette == "pilotViolet" ? WristTone.lilac : WristTone.sky)
+                    VStack(spacing: 4) {
+                        Text(link.privacyDrawerBadge)
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(pColor)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Button("Wipe") { link.wipePrivacy() }
+                                .buttonStyle(.borderedProminent)
+                                .tint(WristTone.petal)
+                                .foregroundStyle(WristTone.paper)
+                            Button(link.privacyZeroRetention ? "ZR On" : "ZR Off") {
+                                link.toggleZeroRetention()
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(WristTone.lilac)
+                        }
+                    }
+                }
+                if !link.modelSwitcherBadge.isEmpty {
+                    let mColor = link.modelSwitcherPalette == "pilotRose" ? WristTone.petal : (link.modelSwitcherPalette == "pilotViolet" ? WristTone.lilac : WristTone.sky)
+                    VStack(spacing: 4) {
+                        Text(link.modelSwitcherBadge)
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(mColor)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Button("Auto") { link.selectModelRoute("auto_smart") }
+                                .buttonStyle(.bordered)
+                                .tint(WristTone.sky)
+                            Button(link.nextEffortLabel) { link.cycleEffortTier() }
+                                .buttonStyle(.bordered)
+                                .tint(WristTone.lilac)
+                        }
+                    }
+                }
+                if !link.streamHealthBadge.isEmpty {
+                    let sColor = link.streamPalette == "pilotRose" ? WristTone.petal : (link.streamPalette == "pilotViolet" ? WristTone.lilac : WristTone.sky)
+                    VStack(spacing: 4) {
+                        Text(link.streamHealthBadge)
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(sColor)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Button(link.nextStreamQualityLabel) { link.cycleStreamQuality() }
+                                .buttonStyle(.bordered)
+                                .tint(WristTone.sky)
+                            Button(link.streamPaused ? "Show" : "Hide") { link.toggleStreamPaused() }
+                                .buttonStyle(.bordered)
+                                .tint(WristTone.petal)
+                        }
+                    }
+                }
+                if !link.timelineBadge.isEmpty {
+                    let tColor = link.timelinePalette == "pilotRose" ? WristTone.petal : (link.timelinePalette == "pilotViolet" ? WristTone.lilac : WristTone.sky)
+                    VStack(spacing: 4) {
+                        Text(link.timelineBadge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(tColor)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(1)
+                        if !link.timelineBlockedID.isEmpty {
+                            HStack(spacing: 4) {
+                                if !link.timelineBlockedCommitting {
+                                    Button("Retry") { link.retryBlockedStep() }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(WristTone.sky)
+                                        .foregroundStyle(WristTone.paper)
+                                }
+                                Button("Skip") { link.skipBlockedStep() }
+                                    .buttonStyle(.bordered)
+                                    .tint(WristTone.lilac)
+                            }
+                        }
+                    }
+                }
+                if !link.localVsCloudBadge.isEmpty {
+                    let cmpTint = link.localVsCloudPalette == "pilotViolet" ? WristTone.lilac : WristTone.sky
+                    let peak = Double(max(link.localVsCloudLocalMs, link.localVsCloudCloudMs, 1))
+                    let locFrac = min(1.0, max(0.14, Double(link.localVsCloudLocalMs) / peak))
+                    let cldFrac = min(1.0, max(0.14, Double(link.localVsCloudCloudMs) / peak))
+                    VStack(spacing: 4) {
+                        Text(link.localVsCloudBadge)
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(cmpTint)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(1)
+                        VStack(spacing: 2) {
+                            GeometryReader { geo in
+                                Capsule().fill(WristTone.sky)
+                                    .frame(width: max(8, geo.size.width * CGFloat(locFrac)))
+                            }
+                            .frame(height: 4)
+                            GeometryReader { geo in
+                                Capsule().fill(WristTone.lilac)
+                                    .frame(width: max(8, geo.size.width * CGFloat(cldFrac)))
+                            }
+                            .frame(height: 4)
+                        }
+                        Button(link.localVsCloudLocalFirst ? "Local First: On" : "Local First: Off") {
+                            link.toggleLocalFirstMode()
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(cmpTint)
+                    }
+                }
                 if !link.fleetHealNode.isEmpty && !link.fleetHealHeadline.isEmpty {
                     let healTint = link.fleetHealPalette == "pilotRose" ? WristTone.petal : (link.fleetHealPalette == "pilotSky" ? WristTone.sky : WristTone.lilac)
                     Text(link.fleetHealHeadline)
@@ -264,6 +492,51 @@ struct Wrist: View {
     @Published private(set) var duplexRailLabel = ""
     @Published private(set) var duplexRailPalette = "pilotSky"
     @Published private(set) var duplexRailHeld = false
+    @Published private(set) var growthBadge = ""
+    @Published private(set) var growthSavingsPct = 0
+    @Published private(set) var growthPalette = "pilotSky"
+    @Published private(set) var privacyDrawerBadge = ""
+    @Published private(set) var privacyZeroRetention = false
+    @Published private(set) var privacyPalette = "pilotSky"
+    @Published private(set) var modelSwitcherBadge = ""
+    @Published private(set) var modelEffortTier = "balanced"
+    @Published private(set) var modelSwitcherPalette = "pilotSky"
+    @Published private(set) var streamHealthBadge = ""
+    @Published private(set) var streamQualityTier = "auto"
+    @Published private(set) var streamPaused = false
+    @Published private(set) var streamPalette = "pilotSky"
+    @Published private(set) var timelineBadge = ""
+    @Published private(set) var timelineBlockedID = ""
+    @Published private(set) var timelineBlockedCommitting = false
+    @Published private(set) var timelinePalette = "pilotSky"
+    @Published private(set) var commitGateID = ""
+    @Published private(set) var commitGateWho = ""
+    @Published private(set) var commitGateWhat = ""
+    @Published private(set) var commitGateStatus = ""
+    @Published private(set) var commitGateExpiresMs: UInt64 = 0
+    @Published private(set) var commitGateHoldMs = 1200
+    @Published private(set) var localVsCloudBadge = ""
+    @Published private(set) var localVsCloudLocalMs = 0
+    @Published private(set) var localVsCloudCloudMs = 0
+    @Published private(set) var localVsCloudReplays = 0
+    @Published private(set) var localVsCloudLocalFirst = true
+    @Published private(set) var localVsCloudPalette = "pilotSky"
+
+    var nextEffortLabel: String {
+        switch modelEffortTier {
+        case "fast": return "Balanced"
+        case "balanced": return "Deep"
+        default: return "Fast"
+        }
+    }
+
+    var nextStreamQualityLabel: String {
+        switch streamQualityTier {
+        case "auto": return "Saver"
+        case "saver": return "Crisp"
+        default: return "Auto"
+        }
+    }
 
     var stopped: Bool { title == "Stopped" }
     var paused: Bool { title == "Paused" }
@@ -299,6 +572,41 @@ struct Wrist: View {
     func undoAllChanges() { if changeDiffReversible > 0 { send(["undo_all": true]) } }
     func bargeIn() { send(["barge_in": true]) }
     func holdCommit() { send(["hold_commit": true]) }
+    func wipePrivacy() { send(["privacy_wipe": true]) }
+    func toggleZeroRetention() { send(["toggle_zero_retention": !privacyZeroRetention]) }
+    func selectModelRoute(_ routeID: String) { send(["select_model_route": routeID]) }
+    func cycleEffortTier() {
+        let next = modelEffortTier == "fast" ? "balanced" : (modelEffortTier == "balanced" ? "deep" : "fast")
+        send(["set_effort_tier": next])
+    }
+    func cycleStreamQuality() {
+        let next = streamQualityTier == "auto" ? "saver" : (streamQualityTier == "saver" ? "crisp" : "auto")
+        send(["set_stream_quality": next])
+    }
+    func toggleStreamPaused() {
+        send(["pause_screen_stream": !streamPaused])
+    }
+    func retryBlockedStep() {
+        if !timelineBlockedID.isEmpty && !timelineBlockedCommitting {
+            send(["retry_last_step": timelineBlockedID])
+        }
+    }
+    func skipBlockedStep() {
+        if !timelineBlockedID.isEmpty {
+            send(["skip_blocked_step": timelineBlockedID])
+        }
+    }
+    func approveCommitGate(heldMs: Int) {
+        guard !commitGateID.isEmpty, heldMs >= max(800, commitGateHoldMs) else { return }
+        send(["approve_commit_gate": ["gate_id": commitGateID, "hold_ms": heldMs]])
+    }
+    func denyCommitGate() {
+        guard !commitGateID.isEmpty else { return }
+        send(["deny_commit_gate": commitGateID])
+    }
+    func toggleLocalFirstMode() {
+        send(["set_local_first_mode": !localVsCloudLocalFirst])
+    }
     func reconnectFleetPeer() { if !fleetHealNode.isEmpty { send(["reconnect_peer": fleetHealNode]) } }
     func stop() { send(["stop": true]) }
     func pause() { send(["pause": true]) }
@@ -360,7 +668,36 @@ struct Wrist: View {
         duplexRailState: String? = nil,
         duplexRailLabel: String? = nil,
         duplexRailPalette: String? = nil,
-        duplexRailHeld: Bool? = nil
+        duplexRailHeld: Bool? = nil,
+        growthBadge: String? = nil,
+        growthSavingsPct: Int? = nil,
+        growthPalette: String? = nil,
+        privacyDrawerBadge: String? = nil,
+        privacyZeroRetention: Bool? = nil,
+        privacyPalette: String? = nil,
+        modelSwitcherBadge: String? = nil,
+        modelEffortTier: String? = nil,
+        modelSwitcherPalette: String? = nil,
+        streamHealthBadge: String? = nil,
+        streamQualityTier: String? = nil,
+        streamPaused: Bool? = nil,
+        streamPalette: String? = nil,
+        timelineBadge: String? = nil,
+        timelineBlockedID: String? = nil,
+        timelineBlockedCommitting: Bool? = nil,
+        timelinePalette: String? = nil,
+        commitGateID: String? = nil,
+        commitGateWho: String? = nil,
+        commitGateWhat: String? = nil,
+        commitGateStatus: String? = nil,
+        commitGateExpiresMs: UInt64? = nil,
+        commitGateHoldMs: Int? = nil,
+        localVsCloudBadge: String? = nil,
+        localVsCloudLocalMs: Int? = nil,
+        localVsCloudCloudMs: Int? = nil,
+        localVsCloudReplays: Int? = nil,
+        localVsCloudLocalFirst: Bool? = nil,
+        localVsCloudPalette: String? = nil
     ) {
         counting = phase == "holding"
         working = phase == "working"
@@ -398,6 +735,35 @@ struct Wrist: View {
         if let duplexRailLabel { self.duplexRailLabel = duplexRailLabel }
         if let duplexRailPalette { self.duplexRailPalette = duplexRailPalette }
         if let duplexRailHeld { self.duplexRailHeld = duplexRailHeld }
+        if let growthBadge { self.growthBadge = growthBadge }
+        if let growthSavingsPct { self.growthSavingsPct = growthSavingsPct }
+        if let growthPalette { self.growthPalette = growthPalette }
+        if let privacyDrawerBadge { self.privacyDrawerBadge = privacyDrawerBadge }
+        if let privacyZeroRetention { self.privacyZeroRetention = privacyZeroRetention }
+        if let privacyPalette { self.privacyPalette = privacyPalette }
+        if let modelSwitcherBadge { self.modelSwitcherBadge = modelSwitcherBadge }
+        if let modelEffortTier { self.modelEffortTier = modelEffortTier }
+        if let modelSwitcherPalette { self.modelSwitcherPalette = modelSwitcherPalette }
+        if let streamHealthBadge { self.streamHealthBadge = streamHealthBadge }
+        if let streamQualityTier { self.streamQualityTier = streamQualityTier }
+        if let streamPaused { self.streamPaused = streamPaused }
+        if let streamPalette { self.streamPalette = streamPalette }
+        if let timelineBadge { self.timelineBadge = timelineBadge }
+        if let timelineBlockedID { self.timelineBlockedID = timelineBlockedID }
+        if let timelineBlockedCommitting { self.timelineBlockedCommitting = timelineBlockedCommitting }
+        if let timelinePalette { self.timelinePalette = timelinePalette }
+        if let commitGateID { self.commitGateID = commitGateID }
+        if let commitGateWho { self.commitGateWho = commitGateWho }
+        if let commitGateWhat { self.commitGateWhat = commitGateWhat }
+        if let commitGateStatus { self.commitGateStatus = commitGateStatus }
+        if let commitGateExpiresMs { self.commitGateExpiresMs = commitGateExpiresMs }
+        if let commitGateHoldMs { self.commitGateHoldMs = commitGateHoldMs }
+        if let localVsCloudBadge { self.localVsCloudBadge = localVsCloudBadge }
+        if let localVsCloudLocalMs { self.localVsCloudLocalMs = localVsCloudLocalMs }
+        if let localVsCloudCloudMs { self.localVsCloudCloudMs = localVsCloudCloudMs }
+        if let localVsCloudReplays { self.localVsCloudReplays = localVsCloudReplays }
+        if let localVsCloudLocalFirst { self.localVsCloudLocalFirst = localVsCloudLocalFirst }
+        if let localVsCloudPalette { self.localVsCloudPalette = localVsCloudPalette }
         title = ["ready": "Ready", "working": "Working", "holding": "About to do it", "paused": "Paused", "stopped": "Stopped"][phase] ?? "Pilot"
         line = words
     }
@@ -444,6 +810,36 @@ struct Wrist: View {
         let duplexRailLabel = context["duplex_rail_label"] as? String ?? ""
         let duplexRailPalette = context["duplex_rail_palette"] as? String ?? "pilotSky"
         let duplexRailHeld = context["duplex_rail_held"] as? Bool ?? false
+        let growthBadge = context["growth_badge"] as? String ?? ""
+        let growthSavingsPct = context["growth_savings_pct"] as? Int ?? 0
+        let growthPalette = context["growth_palette"] as? String ?? "pilotSky"
+        let privacyDrawerBadge = context["privacy_drawer_badge"] as? String ?? ""
+        let privacyZeroRetention = context["privacy_zero_retention"] as? Bool ?? false
+        let privacyPalette = context["privacy_palette"] as? String ?? "pilotSky"
+        let modelSwitcherBadge = context["model_switcher_badge"] as? String ?? ""
+        let modelEffortTier = context["model_effort_tier"] as? String ?? "balanced"
+        let modelSwitcherPalette = context["model_switcher_palette"] as? String ?? "pilotSky"
+        let streamHealthBadge = context["stream_health_badge"] as? String ?? ""
+        let streamQualityTier = context["stream_quality_tier"] as? String ?? "auto"
+        let streamPaused = context["stream_paused"] as? Bool ?? false
+        let streamPalette = context["stream_palette"] as? String ?? "pilotSky"
+        let timelineBadge = context["timeline_badge"] as? String ?? ""
+        let timelineBlockedID = context["timeline_blocked_id"] as? String ?? ""
+        let timelineBlockedCommitting = context["timeline_blocked_committing"] as? Bool ?? false
+        let timelinePalette = context["timeline_palette"] as? String ?? "pilotSky"
+        let commitGateID = context["commit_gate_id"] as? String ?? ""
+        let commitGateWho = context["commit_gate_who"] as? String ?? ""
+        let commitGateWhat = context["commit_gate_what"] as? String ?? ""
+        let commitGateStatus = context["commit_gate_status"] as? String ?? ""
+        let commitGateExpRaw = (context["commit_gate_expires_ms"] as? NSNumber)?.int64Value ?? 0
+        let commitGateExpiresMs = commitGateExpRaw > 0 ? UInt64(bitPattern: commitGateExpRaw) : 0
+        let commitGateHoldMs = context["commit_gate_hold_ms"] as? Int ?? 1200
+        let localVsCloudBadge = context["local_vs_cloud_badge"] as? String ?? ""
+        let localVsCloudLocalMs = context["local_vs_cloud_local_ms"] as? Int ?? 0
+        let localVsCloudCloudMs = context["local_vs_cloud_cloud_ms"] as? Int ?? 0
+        let localVsCloudReplays = context["local_vs_cloud_replays"] as? Int ?? 0
+        let localVsCloudLocalFirst = context["local_vs_cloud_local_first"] as? Bool ?? true
+        let localVsCloudPalette = context["local_vs_cloud_palette"] as? String ?? "pilotSky"
         Task { @MainActor in
             self.take(
                 phase: phase,
@@ -481,7 +877,36 @@ struct Wrist: View {
                 duplexRailState: duplexRailState,
                 duplexRailLabel: duplexRailLabel,
                 duplexRailPalette: duplexRailPalette,
-                duplexRailHeld: duplexRailHeld
+                duplexRailHeld: duplexRailHeld,
+                growthBadge: growthBadge,
+                growthSavingsPct: growthSavingsPct,
+                growthPalette: growthPalette,
+                privacyDrawerBadge: privacyDrawerBadge,
+                privacyZeroRetention: privacyZeroRetention,
+                privacyPalette: privacyPalette,
+                modelSwitcherBadge: modelSwitcherBadge,
+                modelEffortTier: modelEffortTier,
+                modelSwitcherPalette: modelSwitcherPalette,
+                streamHealthBadge: streamHealthBadge,
+                streamQualityTier: streamQualityTier,
+                streamPaused: streamPaused,
+                streamPalette: streamPalette,
+                timelineBadge: timelineBadge,
+                timelineBlockedID: timelineBlockedID,
+                timelineBlockedCommitting: timelineBlockedCommitting,
+                timelinePalette: timelinePalette,
+                commitGateID: commitGateID,
+                commitGateWho: commitGateWho,
+                commitGateWhat: commitGateWhat,
+                commitGateStatus: commitGateStatus,
+                commitGateExpiresMs: commitGateExpiresMs,
+                commitGateHoldMs: commitGateHoldMs,
+                localVsCloudBadge: localVsCloudBadge,
+                localVsCloudLocalMs: localVsCloudLocalMs,
+                localVsCloudCloudMs: localVsCloudCloudMs,
+                localVsCloudReplays: localVsCloudReplays,
+                localVsCloudLocalFirst: localVsCloudLocalFirst,
+                localVsCloudPalette: localVsCloudPalette
             )
         }
     }

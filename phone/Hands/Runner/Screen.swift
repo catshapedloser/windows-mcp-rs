@@ -14,6 +14,8 @@ struct Element {
     var frame: CGRect
     /// Part of the system's typing helper above the keys.
     let helper: Bool
+    /// Raw accessibility identifier when provided by UIKit/SwiftUI.
+    var identifier: String = ""
 }
 
 /// One of two apps held side by side on an unfolded screen.
@@ -298,7 +300,7 @@ final class Screen {
     /// A display's size in points. Asked without a picture where possible: photographing the
     /// display that is off fails on a real phone.
     private static var sizes: [Int64: CGSize] = [:]
-    private static func currentDisplayScale() -> CGFloat {
+    static func currentDisplayScale() -> CGFloat {
         for scene in UIApplication.shared.connectedScenes {
             if let ws = scene as? UIWindowScene, ws.screen.scale >= 1.0 {
                 return ws.screen.scale
@@ -503,7 +505,8 @@ final class Screen {
             lines.append(line)
             elements.append(Element(id: id, line: line, center: found.center, value: found.value,
                                     focused: found.focused, secure: found.secure, kind: found.kind,
-                                    name: found.name, frame: found.frame, helper: found.helper))
+                                    name: found.name, frame: found.frame, helper: found.helper,
+                                    identifier: found.identifier))
         }
         let label = root.label.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = [label.isEmpty ? nil : label, walk.navigationTitle].compactMap { $0 }.joined(separator: " - ")
@@ -544,6 +547,7 @@ private struct Found {
     let name: String
     var frame: CGRect
     let helper: Bool
+    let identifier: String
     var local = false
     var stays = false
 }
@@ -758,7 +762,7 @@ private struct Walk {
         if value == placeholder { value = "" }
         let interactive: Set<XCUIElement.ElementType> = [
             .button, .cell, .textField, .secureTextField, .searchField, .textView, .switch, .toggle, .slider,
-            .link, .icon, .menuItem, .checkBox, .radioButton, .picker, .pickerWheel, .stepper, .datePicker,
+            .link, .tab, .icon, .menuItem, .checkBox, .radioButton, .picker, .pickerWheel, .stepper, .datePicker,
             .segmentedControl, .pageIndicator,
         ]
         let editable = type == .textField || type == .secureTextField || type == .searchField || type == .textView
@@ -800,7 +804,7 @@ private struct Walk {
         bytes += head.utf8.count + tail.utf8.count
         return Found(key: "\(type.rawValue)|\(name)|\(node.identifier)|\(Int(center.x)),\(Int(center.y))",
                      head: head, tail: tail, center: center, value: value, focused: focused,
-                     secure: type == .secureTextField, kind: kind(type), name: name, frame: frame, helper: helping, local: local, stays: stays)
+                     secure: type == .secureTextField, kind: kind(type), name: name, frame: frame, helper: helping, identifier: clean(node.identifier), local: local, stays: stays)
     }
 
     private func thumb(in node: any XCUIElementSnapshot, narrower width: CGFloat) -> CGRect? {
@@ -839,11 +843,13 @@ private struct Walk {
         case .slider: "slider"
         case .cell: "cell"
         case .link: "link"
+        case .tab: "tab"
         case .image: "image"
         case .icon: "icon"
         case .menuItem: "menuitem"
         case .picker, .pickerWheel, .datePicker: "picker"
         case .segmentedControl: "segments"
+        case .stepper: "stepper"
         case .pageIndicator: "pages"
         case .checkBox: "checkbox"
         case .radioButton: "radio"

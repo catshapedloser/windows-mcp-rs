@@ -538,6 +538,14 @@ import CoreImage.CIFilterBuiltins
     private var goalDigest:RemoteGoalDigest?=nil
     private var changeDiff:RemoteChangeDiffSheet?=nil
     private var duplexVoiceRail:RemoteDuplexVoiceRail?=nil
+    private var growthCard:RemoteGrowthCard?=nil
+    private var privacyDrawer:RemotePrivacyShieldDrawer?=nil
+    private var modelSwitcher:RemoteModelEffortSwitcher?=nil
+    private var streamHealth:RemoteStreamHealthStrip?=nil
+    private var actionTimeline:RemoteActionTimelineDrawer?=nil
+    private var commitGate:RemoteCommitGatePreview?=nil
+    private var localVsCloud:RemoteLocalVsCloudPill?=nil
+    private var tpsTrendHistory:[Double]=[]
     private var lastLocalTelemetryFetch:TimeInterval=0
     private var fetchingLocalTelemetry=false
     private let localTelemetryTTL:TimeInterval=120.0
@@ -614,6 +622,9 @@ import CoreImage.CIFilterBuiltins
                 self.efficiencySummary=eff
                 if !eff.savingsPill.isEmpty{self.localSavingsPill=eff.savingsPill}
                 if !eff.weeklyBadge.isEmpty{self.efficiencyBadge=eff.weeklyBadge}
+                if let synth = GrowthCardParser.synthesize(efficiency: eff, speedometer: self.localSpeedometer, trendHistory: self.tpsTrendHistory) {
+                    self.growthCard = synth
+                }
                 changed=true
             }
             if changed,self.host.linked{self.publish()}
@@ -704,6 +715,15 @@ import CoreImage.CIFilterBuiltins
             if let parsedSpeed = LocalSpeedometerParser.parse(rawSpeed) {
                 let changed = localSpeedometer != parsedSpeed
                 localSpeedometer = parsedSpeed
+                if parsedSpeed.tokensPerSec > 0 {
+                    tpsTrendHistory.append(parsedSpeed.tokensPerSec)
+                    if tpsTrendHistory.count > GrowthCardParser.maxTrendPoints {
+                        tpsTrendHistory.removeFirst(tpsTrendHistory.count - GrowthCardParser.maxTrendPoints)
+                    }
+                }
+                if let synth = GrowthCardParser.synthesize(efficiency: efficiencySummary, speedometer: parsedSpeed, trendHistory: tpsTrendHistory) {
+                    growthCard = synth
+                }
                 if phase == "local_speedometer" || phase == "local_model_scorecard" {
                     if changed, host.linked { publish() }
                     return
@@ -713,6 +733,15 @@ import CoreImage.CIFilterBuiltins
                   let parsedSpeed = LocalSpeedometerParser.parse(value) {
             let changed = localSpeedometer != parsedSpeed
             localSpeedometer = parsedSpeed
+            if parsedSpeed.tokensPerSec > 0 {
+                tpsTrendHistory.append(parsedSpeed.tokensPerSec)
+                if tpsTrendHistory.count > GrowthCardParser.maxTrendPoints {
+                    tpsTrendHistory.removeFirst(tpsTrendHistory.count - GrowthCardParser.maxTrendPoints)
+                }
+            }
+            if let synth = GrowthCardParser.synthesize(efficiency: efficiencySummary, speedometer: parsedSpeed, trendHistory: tpsTrendHistory) {
+                growthCard = synth
+            }
             if changed, host.linked { publish() }
             return
         }
@@ -753,6 +782,84 @@ import CoreImage.CIFilterBuiltins
             if phase == "duplex_voice_rail" || phase == "barge_in_rail" || phase == "full_duplex" {
                 if changed, host.linked { publish() }
                 return
+            }
+        }
+        if value["growth_card"] != nil || value["visual_progress"] != nil || value["speedometer_growth"] != nil || phase == "growth_card" || phase == "visual_progress" || phase == "speedometer_growth" {
+            let parsedGrowth = GrowthCardParser.parse(value)
+            let changed = growthCard != parsedGrowth
+            growthCard = parsedGrowth
+            if phase == "growth_card" || phase == "visual_progress" || phase == "speedometer_growth" {
+                if changed, host.linked { publish() }
+                return
+            }
+        }
+        if value["privacy_drawer"] != nil || value["privacy_shield"] != nil || value["privacy_wipe"] != nil || phase == "privacy_shield" || phase == "privacy_wipe" {
+            if let parsedPrivacy = PrivacyShieldDrawerArbiter.parse(value) {
+                let changed = privacyDrawer != parsedPrivacy
+                privacyDrawer = parsedPrivacy
+                privacyZeroRetention = parsedPrivacy.zeroRetention
+                privacyRedactions = max(privacyRedactions ?? 0, parsedPrivacy.redactionsTotal)
+                if phase == "privacy_shield" || phase == "privacy_wipe" {
+                    if changed, host.linked { publish() }
+                    return
+                }
+            }
+        }
+        if value["model_switcher"] != nil || value["universal_model_switcher"] != nil || value["model_catalog"] != nil || value["effort_tier"] != nil || phase == "model_switcher" || phase == "model_catalog" {
+            if let parsedSwitcher = ModelEffortSwitcherBroker.parse(value) {
+                let changed = modelSwitcher != parsedSwitcher
+                modelSwitcher = parsedSwitcher
+                if phase == "model_switcher" || phase == "model_catalog" {
+                    if changed, host.linked { publish() }
+                    return
+                }
+            }
+        }
+        if value["stream_health"] != nil || value["video_cadence"] != nil || value["latency_governor"] != nil || value["live_compactor"] != nil || phase == "stream_health" || phase == "video_cadence" {
+            if let parsedStream = StreamHealthStripArbiter.parse(value) {
+                let changed = streamHealth != parsedStream
+                streamHealth = parsedStream
+                if phase == "stream_health" || phase == "video_cadence" {
+                    if changed, host.linked { publish() }
+                    return
+                }
+            }
+        }
+        if value["action_timeline"] != nil || value["step_timeline"] != nil || value["step_recovery"] != nil || phase == "action_timeline" || phase == "step_timeline" {
+            if let parsedTimeline = ActionTimelineArbiter.parse(value) {
+                let changed = actionTimeline != parsedTimeline
+                actionTimeline = parsedTimeline
+                if phase == "action_timeline" || phase == "step_timeline" {
+                    if changed, host.linked { publish() }
+                    return
+                }
+            }
+        }
+        if value["commit_gate"] != nil || value["commit_gate_preview"] != nil || phase == "commit_gate" {
+            let nowMs = RemoteQuickSequencer.currentEpochMs()
+            if let parsedGate = CommitGatePreviewArbiter.parse(value, nowMs: nowMs) {
+                let changed = commitGate != parsedGate
+                commitGate = parsedGate
+                if phase == "commit_gate" {
+                    if changed, host.linked { publish() }
+                    return
+                }
+            } else if phase == "commit_gate" && value["clear"] as? Bool == true {
+                if commitGate != nil {
+                    commitGate = nil
+                    if host.linked { publish() }
+                }
+                return
+            }
+        }
+        if value["local_vs_cloud"] != nil || value["speed_savings"] != nil || value["local_cloud_comparison"] != nil || phase == "local_vs_cloud" || phase == "speed_savings" {
+            if let parsedCmp = LocalVsCloudPillArbiter.parse(value) {
+                let changed = localVsCloud != parsedCmp
+                localVsCloud = parsedCmp
+                if phase == "local_vs_cloud" || phase == "speed_savings" {
+                    if changed, host.linked { publish() }
+                    return
+                }
             }
         }
         if phase=="complete"{
@@ -1227,7 +1334,19 @@ import CoreImage.CIFilterBuiltins
             fleetHealCards:fleetHealCards,
             voiceLiveTelemetry:voiceLiveTelemetry,localSpeedometer:localSpeedometer,
             gameShield:gameShield,goalDigest:goalDigest,changeDiff:changeDiff,
-            duplexVoiceRail:duplexVoiceRail)
+            duplexVoiceRail:duplexVoiceRail,growthCard:growthCard,
+            privacyDrawer:privacyDrawer,
+            modelSwitcher:modelSwitcher ?? ModelEffortSwitcherBroker.synthesize(
+                localModels:localModels,
+                speedometer:localSpeedometer,
+                catalogModels:models,
+                activeModel:access.commands ? app.models.phoneChoice : nil,
+                existing:nil
+            ),
+            streamHealth:streamHealth,
+            actionTimeline:actionTimeline,
+            commitGate:commitGate.map { CommitGatePreviewArbiter.resolveExpiry($0, nowMs: RemoteQuickSequencer.currentEpochMs()) },
+            localVsCloud:localVsCloud)
         if access.commands,!paused,let picture,picture != sentPicture{data.picture=picture}
         let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
         guard var status=try? encoder.encode(data) else{return}
@@ -1396,6 +1515,9 @@ import CoreImage.CIFilterBuiltins
         )
         switch decision {
         case .executeImmediateStop(let ack):
+            if let cg = commitGate, cg.status == "pending" {
+                commitGate = CommitGatePreviewArbiter.applyDenied(cg)
+            }
             owner?.phoneControl.cancelTask()
             owner?.stop()
             return ack
@@ -1589,6 +1711,151 @@ import CoreImage.CIFilterBuiltins
                     "generation": (duplexVoiceRail?.generation ?? 0) &+ 1,
                 ])
                 duplexVoiceRail = DuplexVoiceRailArbiter.applyHoldCommit(to: duplexVoiceRail)
+            case "privacy_wipe":
+                app.wire.send([
+                    "kind": "privacy_wipe",
+                    "origin": "phone",
+                ])
+                privacyDrawer = PrivacyShieldDrawerArbiter.applyWipe(to: privacyDrawer)
+                let port = DevicesPage.configuredHubPort()
+                if let url = URL(string: "http://127.0.0.1:\(port)/ui/privacy-wipe") {
+                    Task.detached(priority: .userInitiated) {
+                        var req = URLRequest(url: url)
+                        req.httpMethod = "POST"
+                        req.timeoutInterval = 3.0
+                        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                        req.httpBody = Data("{}".utf8)
+                        _ = try? await URLSession.shared.data(for: req)
+                    }
+                }
+            case "toggle_zero_retention":
+                let enabled = (steer == "on")
+                app.wire.send([
+                    "kind": "toggle_zero_retention",
+                    "enabled": enabled,
+                    "origin": "phone",
+                ])
+                privacyZeroRetention = enabled
+                privacyDrawer = PrivacyShieldDrawerArbiter.applyZeroRetention(enabled, to: privacyDrawer)
+            case "select_model_route":
+                let routeID = steer ?? "auto_smart"
+                app.wire.send([
+                    "kind": "select_model_route",
+                    "route_id": routeID,
+                    "origin": "phone",
+                ])
+                modelSwitcher = ModelEffortSwitcherBroker.applyRoute(routeID, to: modelSwitcher)
+            case "set_effort_tier":
+                let tier = steer ?? "balanced"
+                app.wire.send([
+                    "kind": "set_effort_tier",
+                    "effort_tier": tier,
+                    "origin": "phone",
+                ])
+                modelSwitcher = ModelEffortSwitcherBroker.applyEffort(tier, to: modelSwitcher)
+            case "set_stream_quality":
+                let tier = steer ?? "auto"
+                app.wire.send([
+                    "kind": "set_stream_quality",
+                    "quality": tier,
+                    "origin": "phone",
+                ])
+                if tier == "crisp" {
+                    detail = .sharp
+                } else if tier == "saver" {
+                    detail = .saver
+                } else {
+                    detail = .responsive
+                }
+                if stream?.isActive == true {
+                    startMedia()
+                }
+                streamHealth = StreamHealthStripArbiter.applyQuality(tier, to: streamHealth, kvEpochFallback: privacyDrawer?.kvEpoch ?? 1)
+            case "pause_screen_stream":
+                let shouldPause = (steer != "resume")
+                app.wire.send([
+                    "kind": "pause_screen_stream",
+                    "paused": shouldPause,
+                    "origin": "phone",
+                ])
+                if shouldPause, access.target != nil {
+                    endView()
+                }
+                streamHealth = StreamHealthStripArbiter.applyPaused(shouldPause, to: streamHealth, kvEpochFallback: privacyDrawer?.kvEpoch ?? 1)
+            case "retry_last_step":
+                let stepID = GoalRecipeGuard.sanitizeID(steer ?? "latest")
+                let gate = ActionTimelineArbiter.canRetry(stepID: stepID, in: actionTimeline)
+                guard gate.allowed, let drawer = actionTimeline else {
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"\(gate.status)\"}"
+                }
+                app.wire.send([
+                    "kind": "retry_last_step",
+                    "goal_id": drawer.goalID,
+                    "step_id": stepID,
+                    "origin": "phone",
+                ])
+                actionTimeline = ActionTimelineArbiter.applyRetry(stepID: stepID, to: drawer)
+            case "skip_blocked_step":
+                let stepID = GoalRecipeGuard.sanitizeID(steer ?? "latest")
+                let gate = ActionTimelineArbiter.canSkip(stepID: stepID, in: actionTimeline)
+                guard gate.allowed, let drawer = actionTimeline else {
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"\(gate.status)\"}"
+                }
+                app.wire.send([
+                    "kind": "skip_blocked_step",
+                    "goal_id": drawer.goalID,
+                    "step_id": stepID,
+                    "origin": "phone",
+                ])
+                actionTimeline = ActionTimelineArbiter.applySkip(stepID: stepID, to: drawer)
+            case "approve_commit_gate":
+                guard let parsed = CommitGatePreviewArbiter.parseApprovalPayload(steer ?? "") else {
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"invalid_commit_gate_payload\"}"
+                }
+                if let current = commitGate {
+                    commitGate = CommitGatePreviewArbiter.resolveExpiry(current, nowMs: now)
+                }
+                let gate = CommitGatePreviewArbiter.canApprove(
+                    gateID: parsed.gateID,
+                    holdMs: parsed.holdMs,
+                    in: commitGate,
+                    nowMs: now
+                )
+                guard gate.allowed, let current = commitGate else {
+                    if host.linked { publish() }
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"\(gate.status)\"}"
+                }
+                app.wire.send([
+                    "kind": "approve_commit_gate",
+                    "gate_id": parsed.gateID,
+                    "hold_ms": parsed.holdMs,
+                    "origin": "phone",
+                ])
+                commitGate = CommitGatePreviewArbiter.applyApproved(current)
+            case "deny_commit_gate":
+                let gateID = GoalRecipeGuard.sanitizeID(steer ?? "")
+                if let current = commitGate {
+                    commitGate = CommitGatePreviewArbiter.resolveExpiry(current, nowMs: now)
+                }
+                let gate = CommitGatePreviewArbiter.canDeny(gateID: gateID, in: commitGate)
+                guard gate.allowed, let current = commitGate else {
+                    if host.linked { publish() }
+                    return "{\"ok\":false,\"seq\":\(cmdSeq),\"status\":\"\(gate.status)\"}"
+                }
+                app.wire.send([
+                    "kind": "deny_commit_gate",
+                    "gate_id": current.gateID,
+                    "origin": "phone",
+                ])
+                commitGate = CommitGatePreviewArbiter.applyDenied(current)
+            case "set_local_first_mode":
+                let enabled = (steer == "on" || steer == "true")
+                app.wire.send([
+                    "kind": "set_local_first_mode",
+                    "enabled": enabled,
+                    "origin": "phone",
+                ])
+                localVsCloud = LocalVsCloudPillArbiter.applyLocalFirst(enabled, to: localVsCloud)
             default:
                 break
             }

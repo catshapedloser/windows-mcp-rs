@@ -37,7 +37,7 @@ struct HandsPillWidget: Widget {
             } minimal: {
                 Cat(size: 20)
             }
-            .keylineTint(context.state.phase == .stopped || context.state.phase == .paused ? Tone.petal : ((context.state.fleetWarn ?? 0) > 0 || context.state.focusShieldMode == "screen_share_shielded" || context.state.focusShieldMode == "focus_shielded") ? Tone.lilac : Tone.sky)
+            .keylineTint((context.state.commitGatePending == true) || context.state.phase == .stopped || context.state.phase == .paused ? Tone.petal : ((context.state.fleetWarn ?? 0) > 0 || context.state.focusShieldMode == "screen_share_shielded" || context.state.focusShieldMode == "focus_shielded") ? Tone.lilac : Tone.sky)
         }
         // The small one is what a paired watch shows in its Smart Stack.
         .supplementalActivityFamilies([.small])
@@ -51,7 +51,7 @@ private struct Banner: View {
     let stale: Bool
 
     var body: some View {
-        if family == .small || state.phase == .holding {
+        if family == .small || state.phase == .holding || state.commitGatePending == true {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Cat(size: 22)
@@ -87,7 +87,24 @@ private struct Words: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.headline).foregroundStyle(.white)
-            if let until = state.until, state.phase == .holding, !stale {
+            if state.commitGatePending == true, !stale {
+                if let who = state.commitGateWho, !who.isEmpty {
+                    Text("\(who): \(state.commitGateWhat ?? "")")
+                        .font(.subheadline)
+                        .foregroundStyle(Tone.muted)
+                        .lineLimit(2)
+                }
+                HStack(spacing: 6) {
+                    Text("Open Duo to hold or cancel")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Tone.petal)
+                    if let until = state.until {
+                        Text(timerInterval: Date()...max(until, Date()), countsDown: true)
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(Tone.lilac)
+                    }
+                }
+            } else if let until = state.until, state.phase == .holding, !stale {
                 HStack(spacing: 4) {
                     Text(state.line.isEmpty ? "Going on in" : "\(state.line) in")
                     Text(timerInterval: Date()...max(until, Date()), countsDown: true)
@@ -96,7 +113,7 @@ private struct Words: View {
             } else {
                 Text(detail).font(.subheadline).foregroundStyle(Tone.muted).lineLimit(1)
             }
-            if !stale, let meta = metadataLine {
+            if !stale, state.commitGatePending != true, let meta = metadataLine {
                 let quietAccent = (state.privacyRedactions ?? 0) > 0
                     || (state.fleetWarn ?? 0) > 0
                     || state.focusShieldMode == "screen_share_shielded"
@@ -127,6 +144,9 @@ private struct Words: View {
         if let speed = state.localSpeedBadge, !speed.isEmpty {
             parts.append(speed)
         }
+        if let growth = state.growthBadge, !growth.isEmpty {
+            parts.append(growth)
+        }
         if let game = state.gameShieldBadge, !game.isEmpty {
             parts.append(game)
         }
@@ -135,8 +155,25 @@ private struct Words: View {
         } else if state.focusShieldMode == "focus_shielded" {
             parts.append("Focus Quiet")
         }
-        if let redactions = state.privacyRedactions, redactions > 0 {
+        if let privacyBadge = state.privacyDrawerBadge, !privacyBadge.isEmpty {
+            parts.append(privacyBadge)
+        } else if let redactions = state.privacyRedactions, redactions > 0 {
             parts.append("Shield \(redactions)")
+        }
+        if let modelBadge = state.modelSwitcherBadge, !modelBadge.isEmpty {
+            parts.append(modelBadge)
+        }
+        if let streamBadge = state.streamHealthBadge, !streamBadge.isEmpty {
+            parts.append(streamBadge)
+        }
+        if let timelineBadge = state.actionTimelineBadge, !timelineBadge.isEmpty {
+            parts.append(timelineBadge)
+        }
+        if let cgBadge = state.commitGateBadge, !cgBadge.isEmpty {
+            parts.append(cgBadge)
+        }
+        if let cmpBadge = state.localVsCloudBadge, !cmpBadge.isEmpty {
+            parts.append(cmpBadge)
         }
         let ok = state.fleetOk ?? 0
         let warn = state.fleetWarn ?? 0
@@ -148,6 +185,9 @@ private struct Words: View {
 
     private var title: String {
         if stale { return "Agent not connected" }
+        if state.commitGatePending == true {
+            return state.commitGateBadge ?? "Can't undo"
+        }
         let prefix = state.source.map { !$0.isEmpty ? "\($0): " : "" } ?? ""
         switch state.phase {
         case .ready:
@@ -180,6 +220,15 @@ private struct Act: View {
     var body: some View {
         if stale {
             EmptyView()
+        } else if state.commitGatePending == true {
+            HStack(spacing: 6) {
+                Text("Hold in Duo")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Tone.lilac)
+                Button(intent: StopHands()) { Text("Cancel").font(.subheadline.bold()) }
+                    .buttonStyle(.borderedProminent).tint(Tone.petal).foregroundStyle(Tone.paper)
+            }
+            .lineLimit(1).fixedSize()
         } else if state.phase == .stopped || state.phase == .paused {
             HStack(spacing: 6) {
                 Button(intent: ResumeHands()) { Text("Resume").font(.headline).padding(.horizontal, 6) }
@@ -221,7 +270,18 @@ private struct Short: View {
     let state: HandsAttributes.ContentState
 
     var body: some View {
-        if let until = state.until, state.phase == .holding {
+        if state.commitGatePending == true {
+            if let until = state.until {
+                Text(timerInterval: Date()...max(until, Date()), countsDown: true)
+                    .monospacedDigit().lineLimit(1).minimumScaleFactor(0.5).multilineTextAlignment(.center)
+                    .frame(maxWidth: 40).foregroundStyle(Tone.petal)
+            } else {
+                Text("Check")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(Tone.petal)
+                    .lineLimit(1)
+            }
+        } else if let until = state.until, state.phase == .holding {
             Text(timerInterval: Date()...max(until, Date()), countsDown: true)
                 .monospacedDigit().lineLimit(1).minimumScaleFactor(0.5).multilineTextAlignment(.center)
                 .frame(maxWidth: 40).foregroundStyle(Tone.petal)

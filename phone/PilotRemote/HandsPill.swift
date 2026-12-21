@@ -79,7 +79,12 @@ final class HandsPill: @unchecked Sendable {
                 gameShieldBadge: state.gameShieldBadge.map { Self.clamp($0, maxChars: 32) },
                 goalDigestBadge: state.goalDigestBadge.map { Self.clamp($0, maxChars: 32) },
                 changeDiffBadge: state.changeDiffBadge.map { Self.clamp($0, maxChars: 32) },
-                duplexRailBadge: state.duplexRailBadge.map { Self.clamp($0, maxChars: 32) }
+                duplexRailBadge: state.duplexRailBadge.map { Self.clamp($0, maxChars: 32) },
+                growthBadge: state.growthBadge.map { Self.clamp($0, maxChars: 32) },
+                privacyDrawerBadge: state.privacyDrawerBadge.map { Self.clamp($0, maxChars: 32) },
+                modelSwitcherBadge: state.modelSwitcherBadge.map { Self.clamp($0, maxChars: 32) },
+                streamHealthBadge: state.streamHealthBadge.map { Self.clamp($0, maxChars: 32) },
+                actionTimelineBadge: state.actionTimelineBadge.map { Self.clamp($0, maxChars: 32) }
             )
             show(clamped)
         } else {

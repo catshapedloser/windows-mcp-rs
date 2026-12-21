@@ -135,6 +135,66 @@ fn main() {
         );
         return;
     }
+    if argv.get(1).map(String::as_str) == Some("--local-probe") {
+        let mut prompt: Option<String> = None;
+        let mut vision_prompt: Option<String> = None;
+        let mut image_path: Option<std::path::PathBuf> = None;
+        let mut i = 2usize;
+        while i < argv.len() {
+            match argv[i].as_str() {
+                "--image" if i + 1 < argv.len() => {
+                    image_path = Some(std::path::PathBuf::from(&argv[i + 1]));
+                    i += 2;
+                }
+                "--prompt" if i + 1 < argv.len() => {
+                    prompt = Some(argv[i + 1].clone());
+                    i += 2;
+                }
+                "--vision-prompt" if i + 1 < argv.len() => {
+                    vision_prompt = Some(argv[i + 1].clone());
+                    i += 2;
+                }
+                other if prompt.is_none() && !other.starts_with("--") => {
+                    prompt = Some(other.to_string());
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("local-probe tokio runtime");
+            match rt.block_on(pilot::local::run_local_probe(
+                prompt.as_deref(),
+                image_path.as_deref(),
+                vision_prompt.as_deref(),
+            )) {
+                Ok(v) => {
+                    println!("{}", serde_json::to_string(&v).unwrap_or_else(|_| "{}".into()));
+                }
+                Err(e) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error": e})
+                    );
+                    std::process::exit(1);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (prompt, vision_prompt, image_path);
+            println!(
+                "{}",
+                serde_json::json!({"ok": false, "error": "local_probe_supported_on_macos_only"})
+            );
+            std::process::exit(1);
+        }
+        return;
+    }
     if argv.get(1).map(String::as_str) == Some("--spoke-status") {
         let cfg_path = config::config_dir().join("config.toml");
         let port = if cfg_path.is_file() {

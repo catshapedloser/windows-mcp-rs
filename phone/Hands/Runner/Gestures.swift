@@ -171,7 +171,7 @@ extension Acts {
         }
     }
 
-    private func hold(_ p: CGPoint, _ seconds: Double, in view: View) throws {
+    func hold(_ p: CGPoint, _ seconds: Double, in view: View) throws {
         try touch([[[p.x, p.y, 0], [p.x, p.y, seconds]].map { $0.map { Double($0) } }], in: view)
     }
 
@@ -1604,5 +1604,493 @@ extension Acts {
         case "right": CGPoint(x: 1, y: 0)
         default: nil
         }
+    }
+
+    /// Smart Element Finder (`POST /find_element`):
+    /// searches the UI tree by `query`, `role`, and/or `identifier` with optional bounded
+    /// `auto_scroll` (`0..=5` flicks) to locate off-screen items in one call without downloading
+    /// multiple full snapshots. Enforces fail-closed `[masked]` on `isSecureTextEntry` (never
+    /// matches raw password values), `0 ms` `stopRequested()`, stale `frame`, and `permission_alert`.
+    func findElementAction(
+        query rawQuery: String?,
+        role rawRole: String?,
+        identifier rawIdentifier: String?,
+        autoScroll rawAutoScroll: Int?,
+        direction rawDir: String?,
+        maxMatches rawMaxMatches: Int?,
+        frame: String? = nil
+    ) throws -> [String: Any] {
+        let queryNorm = Shot.plain(rawQuery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+        let roleNorm = Shot.plain(rawRole?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+        let idNorm = Shot.plain(rawIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+        guard !queryNorm.isEmpty || !roleNorm.isEmpty || !idNorm.isEmpty else {
+            throw ActError(why: "find_element needs at least one of query, role, or identifier")
+        }
+        let dir = (rawDir ?? "down").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard dir == "down" || dir == "up" else {
+            throw ActError(why: "find_element direction must be down or up")
+        }
+        let maxScrolls = min(max(rawAutoScroll ?? 0, 0), 5)
+        let maxMatches = min(max(rawMaxMatches ?? 10, 1), 20)
+        let start = Date()
+        let elapsedMs = { Int(Date().timeIntervalSince(start) * 1000) }
+
+        if stopRequested() {
+            return [
+                "ok": false,
+                "found": false,
+                "matches": [[String: Any]](),
+                "count": 0,
+                "scrolls_performed": 0,
+                "stopped_reason": "stopped",
+                "failed": "find_element: stopped",
+                "ms": elapsedMs(),
+            ]
+        }
+
+        screen.acted()
+        var latest = try screen.read()
+        screen.keep(latest)
+        let initialBundle = latest.bundle
+        let beforeFrame = latest.frameID
+
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "found": false,
+                "matches": [[String: Any]](),
+                "count": 0,
+                "scrolls_performed": 0,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "before_frame": expected,
+                "failed": "find_element: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": elapsedMs(),
+            ]
+        }
+        if let asked = Risk.permission(latest.openings) {
+            return [
+                "ok": false,
+                "found": false,
+                "matches": [[String: Any]](),
+                "count": 0,
+                "scrolls_performed": 0,
+                "stopped_reason": "permission_alert",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "before_frame": beforeFrame,
+                "failed": "permission alert open: \(asked.prefix(90))",
+                "ms": elapsedMs(),
+            ]
+        }
+
+        // Fail-closed matcher: NEVER inspects raw `value` of `isSecureTextEntry` / `securefield`.
+        func scan(_ view: View) -> (matches: [[String: Any]], maskedCount: Int) {
+            var out: [[String: Any]] = []
+            var maskedCount = 0
+            for el in view.elements where !el.helper {
+                let isSecure = el.secure || el.kind == "securefield"
+                if isSecure { maskedCount += 1 }
+                if !roleNorm.isEmpty {
+                    let k = Shot.plain(el.kind)
+                    if k != roleNorm && !k.contains(roleNorm) { continue }
+                }
+                if !idNorm.isEmpty {
+                    let elID = Shot.plain(el.identifier)
+                    let elName = Shot.plain(el.name)
+                    if !(elID.contains(idNorm) || elName.contains(idNorm)) { continue }
+                }
+                if !queryNorm.isEmpty {
+                    let nameHit = Shot.plain(el.name).contains(queryNorm)
+                    let idHit = Shot.plain(el.identifier).contains(queryNorm)
+                    let valHit = !isSecure && Shot.plain(el.value).contains(queryNorm)
+                    if !(nameHit || idHit || valHit) { continue }
+                }
+                let r = el.frame
+                let safeVal = isSecure ? "[masked]" : String(el.value.prefix(240))
+                var entry: [String: Any] = [
+                    "element_id": el.id,
+                    "kind": el.kind,
+                    "label": String(el.name.prefix(120)),
+                    "identifier": String(el.identifier.prefix(120)),
+                    "value": safeVal,
+                    "is_secure": isSecure,
+                    "rect": [
+                        Int(r.origin.x.rounded()),
+                        Int(r.origin.y.rounded()),
+                        Int(r.size.width.rounded()),
+                        Int(r.size.height.rounded()),
+                    ],
+                    "center": [Int(el.center.x.rounded()), Int(el.center.y.rounded())],
+                    "line": isSecure ? "(\(Int(el.center.x)),\(Int(el.center.y))) securefield \"\(el.name.prefix(80))\" [id:\(el.id)] [value:\"[masked]\"]" : el.line,
+                ]
+                if el.focused { entry["focused"] = true }
+                out.append(entry)
+                if out.count >= maxMatches { break }
+            }
+            return (out, maskedCount)
+        }
+
+        var (matches, maskedTotal) = scan(latest)
+        var scrollsPerformed = 0
+        var stoppedReason: String?
+
+        if matches.isEmpty && maxScrolls > 0 {
+            guard let initialPane = latest.opening ?? latest.panes.first else {
+                stoppedReason = "not_scrollable"
+                screen.deliver(latest)
+                return [
+                    "ok": true,
+                    "found": false,
+                    "matches": matches,
+                    "count": 0,
+                    "scrolls_performed": 0,
+                    "masked_secure_fields": maskedTotal,
+                    "stopped_reason": stoppedReason ?? "not_found",
+                    "bundle": latest.bundle,
+                    "frame": latest.frameID,
+                    "frame_id": latest.frameID,
+                    "before_frame": beforeFrame,
+                    "ms": elapsedMs(),
+                ]
+            }
+            let unit = CGPoint(x: 0, y: dir == "up" ? -1 : 1)
+            var stuckStreak = 0
+            for _ in 1...maxScrolls {
+                if stopRequested() {
+                    screen.deliver(latest)
+                    return [
+                        "ok": false,
+                        "found": false,
+                        "matches": [[String: Any]](),
+                        "count": 0,
+                        "scrolls_performed": scrollsPerformed,
+                        "masked_secure_fields": maskedTotal,
+                        "stopped_reason": "stopped",
+                        "failed": "find_element: stopped",
+                        "bundle": latest.bundle,
+                        "frame": latest.frameID,
+                        "frame_id": latest.frameID,
+                        "before_frame": beforeFrame,
+                        "ms": elapsedMs(),
+                    ]
+                }
+                let activePane = latest.opening ?? latest.panes.first ?? initialPane
+                let box = activePane.intersection(CGRect(x: 0, y: 0, width: latest.size.width, height: latest.floor))
+                guard box.height >= 40 else {
+                    stoppedReason = "not_scrollable"
+                    break
+                }
+                issues = []
+                try scrollWays(unit, at: CGPoint(x: box.midX, y: box.midY), distance: box.height * 0.68, in: latest)[0].make()
+                scrollsPerformed += 1
+                still(within: 0.45, every: 0.06)
+                let next = try settled(since: Date(), before: latest)
+                if let asked = Risk.permission(next.openings) {
+                    screen.deliver(next)
+                    return [
+                        "ok": false,
+                        "found": false,
+                        "matches": [[String: Any]](),
+                        "count": 0,
+                        "scrolls_performed": scrollsPerformed,
+                        "masked_secure_fields": maskedTotal,
+                        "stopped_reason": "permission_alert",
+                        "failed": "permission alert open: \(asked.prefix(90))",
+                        "bundle": next.bundle,
+                        "frame": next.frameID,
+                        "frame_id": next.frameID,
+                        "before_frame": beforeFrame,
+                        "ms": elapsedMs(),
+                    ]
+                }
+                if next.bundle != initialBundle {
+                    latest = next
+                    screen.keep(latest)
+                    stoppedReason = "app_drifted"
+                    break
+                }
+                let sameScreen = next.frameID == latest.frameID && next.lines == latest.lines
+                latest = next
+                screen.keep(latest)
+                let scanned = scan(latest)
+                maskedTotal = max(maskedTotal, scanned.maskedCount)
+                if !scanned.matches.isEmpty {
+                    matches = scanned.matches
+                    break
+                }
+                if sameScreen {
+                    stuckStreak += 1
+                    if stuckStreak >= 2 {
+                        stoppedReason = "edge_stuck"
+                        break
+                    }
+                } else {
+                    stuckStreak = 0
+                }
+            }
+        }
+
+        screen.deliver(latest)
+        var reply: [String: Any] = [
+            "ok": true,
+            "found": !matches.isEmpty,
+            "matches": matches,
+            "count": matches.count,
+            "scrolls_performed": scrollsPerformed,
+            "masked_secure_fields": maskedTotal,
+            "bundle": latest.bundle,
+            "frame": latest.frameID,
+            "frame_id": latest.frameID,
+            "before_frame": beforeFrame,
+            "ms": elapsedMs(),
+        ]
+        if matches.isEmpty {
+            reply["stopped_reason"] = stoppedReason ?? "not_found"
+        }
+        return reply
+    }
+
+    /// Precision Gesture Parity (`POST /gesture`):
+    /// bounded `double_tap`, `long_press` (`duration_ms` `200..=3000`), and `pinch`
+    /// (`scale` `0.25..=4.0`) by `element_id`, `target`, or clamped point `(x, y)`.
+    /// Refuses direct `isSecureTextEntry` targets (`secure_field_blocked`), stale `frame`,
+    /// `permission_alert`, `guardReturn()`, and `0 ms` `stopRequested()`.
+    func gestureAction(
+        gesture rawGesture: String,
+        elementID: Int?,
+        target rawTarget: String?,
+        x: Int?,
+        y: Int?,
+        durationMs rawDurationMs: Int?,
+        scale rawScale: Double?,
+        frame: String? = nil
+    ) throws -> [String: Any] {
+        let gesture = rawGesture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard ["double_tap", "long_press", "pinch"].contains(gesture) else {
+            return [
+                "ok": false,
+                "gesture": gesture,
+                "stopped_reason": "invalid_gesture",
+                "failed": "gesture must be double_tap, long_press, or pinch",
+            ]
+        }
+        let durationMs = rawDurationMs ?? 800
+        if gesture == "long_press" && (durationMs < 200 || durationMs > 3_000) {
+            return [
+                "ok": false,
+                "gesture": gesture,
+                "stopped_reason": "invalid_params",
+                "failed": "long_press duration_ms must be between 200 and 3000",
+            ]
+        }
+        let scale = rawScale ?? 2.0
+        if gesture == "pinch" && (!scale.isFinite || scale < 0.25 || scale > 4.0) {
+            return [
+                "ok": false,
+                "gesture": gesture,
+                "stopped_reason": "invalid_params",
+                "failed": "pinch scale must be between 0.25 and 4.0",
+            ]
+        }
+
+        let start = Date()
+        let elapsedMs = { Int(Date().timeIntervalSince(start) * 1000) }
+        if stopRequested() {
+            return [
+                "ok": false,
+                "gesture": gesture,
+                "stopped_reason": "stopped",
+                "failed": "gesture: stopped",
+                "ms": elapsedMs(),
+            ]
+        }
+
+        clearMarks()
+        screen.acted()
+        let initial = try screen.read()
+        screen.keep(initial)
+        let beforeFrame = initial.frameID
+
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "gesture": gesture,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "before_frame": expected,
+                "failed": "gesture: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": elapsedMs(),
+            ]
+        }
+        if let asked = Risk.permission(initial.openings) {
+            return [
+                "ok": false,
+                "gesture": gesture,
+                "stopped_reason": "permission_alert",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "before_frame": beforeFrame,
+                "failed": "permission alert open: \(asked.prefix(90))",
+                "ms": elapsedMs(),
+            ]
+        }
+        try guardReturn()
+
+        var resolvedElement: Element?
+        var point: CGPoint
+        var wasClamped = false
+
+        let minX: CGFloat = 8
+        let maxX = max(minX, initial.size.width - 8)
+        let minY: CGFloat = 8
+        let maxY = max(minY, initial.size.height - 8)
+        func clampPoint(_ raw: CGPoint) -> (CGPoint, Bool) {
+            let cx = min(max(raw.x, minX), maxX)
+            let cy = min(max(raw.y, minY), maxY)
+            return (CGPoint(x: cx, y: cy), cx != raw.x || cy != raw.y)
+        }
+
+        if let eid = elementID {
+            let res = try target(["#\(eid)"], in: initial)
+            resolvedElement = res.element
+            point = res.point
+        } else if let t = rawTarget?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            let res = try target(t.split(separator: " ").map(String.init), in: initial)
+            resolvedElement = res.element
+            point = res.point
+        } else if let x, let y {
+            let (cp, clamped) = clampPoint(CGPoint(x: CGFloat(x), y: CGFloat(y)))
+            point = cp
+            wasClamped = clamped
+            resolvedElement = initial.elements
+                .filter { !$0.helper && $0.frame.contains(point) }
+                .min { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }
+        } else if gesture == "pinch" {
+            point = CGPoint(x: initial.size.width / 2, y: initial.size.height / 2)
+        } else {
+            return [
+                "ok": false,
+                "gesture": gesture,
+                "stopped_reason": "invalid_params",
+                "failed": "\(gesture) needs element_id, target, or x/y point",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": elapsedMs(),
+            ]
+        }
+
+        // Fail-closed: refuse direct `isSecureTextEntry` / `securefield` targets by ID, name, OR point!
+        let pointOverSecure = initial.elements.first {
+            ($0.secure || $0.kind == "securefield") && $0.frame.insetBy(dx: -4, dy: -4).contains(point)
+        }
+        if let el = resolvedElement, (el.secure || el.kind == "securefield") {
+            return [
+                "ok": false,
+                "gesture": gesture,
+                "stopped_reason": "secure_field_blocked",
+                "failed": "gesture refused on secure/password field",
+                "element_id": el.id,
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": elapsedMs(),
+            ]
+        }
+        if let sec = pointOverSecure {
+            return [
+                "ok": false,
+                "gesture": gesture,
+                "stopped_reason": "secure_field_blocked",
+                "failed": "gesture refused over secure/password field",
+                "element_id": sec.id,
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": elapsedMs(),
+            ]
+        }
+
+        if let meant = resolvedElement, let risk = Risk.of(meant.name, kind: meant.kind), -cleared.timeIntervalSinceNow > 5 {
+            try guardRisk(risk, name: meant.name)
+            cleared = .distantPast
+        }
+
+        if stopRequested() {
+            return [
+                "ok": false,
+                "gesture": gesture,
+                "stopped_reason": "stopped",
+                "failed": "gesture: stopped",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": elapsedMs(),
+            ]
+        }
+
+        Pill.say("working", gesture == "pinch" ? "Pinching" : (gesture == "long_press" ? "Pressing and holding" : "Double tapping"))
+        switch gesture {
+        case "double_tap":
+            let gap = 0.10
+            let steps: [[[Double]]] = [
+                [[Double(point.x), Double(point.y), 0.0], [Double(point.x), Double(point.y), 0.04]],
+                [[Double(point.x), Double(point.y), 0.04 + gap], [Double(point.x), Double(point.y), 0.08 + gap]],
+            ]
+            try touch(steps, in: initial)
+        case "long_press":
+            try hold(point, Double(durationMs) / 1000.0, in: initial)
+        case "pinch":
+            let reach = Double(min(initial.size.width, initial.size.height)) * 0.25
+            let wide = scale >= 1.0 ? max(reach / scale, 22.0) : reach
+            let far = min(max(wide * scale, 16.0), reach * 1.35)
+            let stepsCount = 8
+            let durationSec = 0.35
+            let strokes: [[[Double]]] = [0.0, Double.pi].map { angle in
+                var path: [[Double]] = []
+                for i in 0...stepsCount {
+                    let frac = Double(i) / Double(stepsCount)
+                    let r = wide + (far - wide) * frac
+                    let rawPt = CGPoint(x: point.x + CGFloat(cos(angle) * r), y: point.y + CGFloat(sin(angle) * r))
+                    let (cp, _) = clampPoint(rawPt)
+                    path.append([Double(cp.x), Double(cp.y), durationSec * frac])
+                }
+                if let last = path.last {
+                    path.append([last[0], last[1], last[2] + 0.08])
+                }
+                return path
+            }
+            try touch(strokes, in: initial)
+        default:
+            break
+        }
+
+        let acted = Date()
+        still(within: 0.45, every: 0.06)
+        let after = try screen.read()
+        screen.keep(after)
+        screen.deliver(after)
+        let changed = after.frameID != beforeFrame || after.lines != initial.lines || after.bundle != initial.bundle
+        var reply: [String: Any] = [
+            "ok": true,
+            "gesture": gesture,
+            "point": [Int(point.x.rounded()), Int(point.y.rounded())],
+            "clamped": wasClamped,
+            "changed": changed,
+            "bundle": after.bundle,
+            "frame": after.frameID,
+            "frame_id": after.frameID,
+            "before_frame": beforeFrame,
+            "done": ["\(gesture) \(Int(point.x.rounded())),\(Int(point.y.rounded()))"],
+            "now": describeNow(before: initial, after: after, ms: Int(max(acted, after.at).timeIntervalSince(acted) * 1000)),
+            "ms": elapsedMs(),
+        ]
+        if let el = resolvedElement { reply["element_id"] = el.id }
+        if gesture == "long_press" { reply["duration_ms"] = durationMs }
+        if gesture == "pinch" { reply["scale"] = scale }
+        return reply
     }
 }

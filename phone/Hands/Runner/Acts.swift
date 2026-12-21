@@ -378,7 +378,7 @@ final class Acts {
     }
 
     /// Return is counted down like the Send button where the keyboard says it sends.
-    private func guardReturn() throws {
+    func guardReturn() throws {
         guard try screen.read().returnSends, let risk = Risk.of("Send", kind: "button") else { return }
         // A planned `hold` just now already gave the owner their say.
         if -cleared.timeIntervalSinceNow > 5 { try guardRisk(risk, name: "Return") }
@@ -509,12 +509,56 @@ final class Acts {
         return parts.isEmpty ? nil : parts.joined(separator: "; ")
     }
 
-    /// Compact multi-step phone batch executor (`POST /batch`).
-    /// Runs `tap`/`type`/`scroll`/`wait`/`key`/`expect`/`gone` in one round-trip,
-    /// stopping cleanly on initial stale frame, 0 ms stop request, permission alert, or unexpected bundle drift.
+    /// Multi-step on-device phone macro executor (`POST /batch`, `1..=16` steps).
+    /// Supports safe sub-verbs (`tap`, `type`, `press_keys`, `wait_for`, `scroll`, `swipe`,
+    /// `read_value`, `assert_screen`, `screen_delta`, `home`, `edge_back`, plus legacy `wait`/`key`/`expect`/`gone`),
+    /// blocks recursive `batch` & unknown verbs pre-flight, checks `0 ms` `stopRequested()` + `permission_alert`
+    /// before EVERY step, halts fail-closed on `secure_field_blocked` or step failure, and returns per-step results + `frame_id`.
     func runBatch(steps: [[String: Any]], frame: String? = nil, stopOnDrift: Bool = true) throws -> [String: Any] {
-        guard !steps.isEmpty, steps.count <= 24 else {
-            throw ActError(why: "batch needs between 1 and 24 steps")
+        guard !steps.isEmpty, steps.count <= 16 else {
+            throw ActError(why: "batch needs between 1 and 16 steps")
+        }
+        let allowedOps: Set<String> = [
+            "tap", "type", "press_keys", "wait_for", "scroll", "swipe",
+            "read_value", "assert_screen", "screen_delta", "home", "edge_back",
+            "wait", "key", "expect", "gone",
+        ]
+        // Pre-flight validation before step 1: strictly block recursive `batch` & unknown verbs.
+        for (idx, step) in steps.enumerated() {
+            guard let rawOp = step["op"] as? String else {
+                return [
+                    "ok": false,
+                    "completed_steps": 0,
+                    "total_steps": steps.count,
+                    "stopped_reason": "invalid_step",
+                    "failed": "step \(idx + 1): missing op",
+                    "step_results": [[String: Any]](),
+                    "done": [String](),
+                ]
+            }
+            let op = rawOp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if op == "batch" {
+                return [
+                    "ok": false,
+                    "completed_steps": 0,
+                    "total_steps": steps.count,
+                    "stopped_reason": "recursive_batch_blocked",
+                    "failed": "step \(idx + 1): recursive batch is forbidden",
+                    "step_results": [[String: Any]](),
+                    "done": [String](),
+                ]
+            }
+            guard allowedOps.contains(op) else {
+                return [
+                    "ok": false,
+                    "completed_steps": 0,
+                    "total_steps": steps.count,
+                    "stopped_reason": "invalid_step",
+                    "failed": "step \(idx + 1): unsupported batch op \"\(op)\"",
+                    "step_results": [[String: Any]](),
+                    "done": [String](),
+                ]
+            }
         }
         let start = Date()
         clearMarks()
@@ -541,8 +585,10 @@ final class Acts {
                 "stopped_reason": "stale",
                 "failed": String(said.prefix(190)),
                 "frame": beforeFrame,
+                "frame_id": beforeFrame,
                 "before_frame": beforeFrame,
                 "changed": false,
+                "step_results": [[String: Any]](),
                 "done": [String](),
                 "act_ms": 0,
                 "ms": ms(start, Date()),
@@ -552,6 +598,7 @@ final class Acts {
         var done: [String] = []
         var notes: [String] = gone ? ["the owner had closed the card"] : []
         var stepFrames: [String] = []
+        var stepResults: [[String: Any]] = []
         var failed: String?
         var stoppedReason: String?
         var unmoved = false
@@ -571,26 +618,29 @@ final class Acts {
                 failed = "step \(index + 1): the owner closed the card, which means stop"
                 break
             }
-            guard let rawOp = step["op"] as? String else {
-                stoppedReason = "invalid_step"
-                failed = "step \(index + 1): missing op"
+            let op = (step["op"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let preView = try screen.justRead() ?? screen.read()
+            if let asked = Risk.permission(preView.openings) {
+                stoppedReason = "permission_alert"
+                failed = "step \(index + 1) (\(op)): permission alert open: \(asked.prefix(90))"
+                stepResults.append(["step_index": index, "op": op, "ok": false, "stopped_reason": "permission_alert", "frame_id": preView.frameID])
                 break
             }
-            let op = rawOp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if let expectedFrame = step["expected_frame"] as? String, !expectedFrame.isEmpty {
-                let current = try screen.justRead() ?? screen.read()
-                if current.frameID != expectedFrame {
+                if preView.frameID != expectedFrame {
                     stoppedReason = "stale"
-                    failed = "step \(index + 1) (\(op)): stale frame \(current.frameID) != \(expectedFrame)"
+                    failed = "step \(index + 1) (\(op)): stale frame \(preView.frameID) != \(expectedFrame)"
+                    stepResults.append(["step_index": index, "op": op, "ok": false, "stopped_reason": "stale", "frame_id": preView.frameID])
                     break
                 }
             }
-            let bundleBefore = (screen.justRead() ?? screen.last ?? initial).bundle
+            let bundleBefore = preView.bundle
             issues = []
             sameAsBefore = false
             do {
                 let label: String
                 var note: String?
+                var stepSummary: [String: Any] = ["step_index": index, "op": op, "ok": true]
                 switch op {
                 case "tap":
                     let line: String
@@ -613,11 +663,47 @@ final class Acts {
                     if text.contains("\n") { try guardReturn() }
                     label = clearFirst ? "type --clear \(String(text.prefix(32)))" : "type \(String(text.prefix(32)))"
                     Pill.say("working", clearFirst ? "Replacing text" : "Typing")
-                    if let asked = Risk.permission(try (screen.justRead() ?? screen.read()).openings) {
-                        stoppedReason = "permission_alert"
-                        throw ActError(why: "the phone is asking its owner \"\(asked.prefix(90))\". Only they may answer that: tell them what it asks and stop")
-                    }
                     note = try typeReplacing(text, clearFirst: clearFirst)
+                case "press_keys":
+                    let keys: [String]
+                    if let arr = step["keys"] as? [String], !arr.isEmpty {
+                        keys = arr
+                    } else if let single = step["key"] as? String, !single.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        keys = [single]
+                    } else {
+                        throw ActError(why: "press_keys step needs keys or key")
+                    }
+                    label = "press_keys \(keys.joined(separator: ","))"
+                    Pill.say("working", "Pressing keys")
+                    let res = try pressKeysAction(keys: keys, frame: nil)
+                    if res["ok"] as? Bool != true {
+                        stoppedReason = (res["stopped_reason"] as? String) ?? "step_failed"
+                        stepSummary["ok"] = false
+                        stepSummary["stopped_reason"] = stoppedReason
+                        stepResults.append(stepSummary)
+                        failed = "step \(index + 1) (press_keys): \((res["failed"] as? String) ?? "failed")"
+                        break
+                    }
+                    stepSummary["executed"] = res["executed"]
+                case "wait_for":
+                    let mode = step["mode"] as? String
+                    let text = (step["text"] as? String) ?? (step["appear"] as? String) ?? (step["text_contains"] as? String)
+                    let goneText = (step["gone"] as? String) ?? (step["disappear"] as? String)
+                    let timeout = (step["timeout"] as? NSNumber)?.doubleValue
+                    let timeoutMs = (step["timeout_ms"] as? NSNumber)?.intValue
+                    let intervalMs = (step["interval_ms"] as? NSNumber)?.intValue
+                    label = "wait_for \(mode ?? (text != nil ? "appear" : "disappear"))"
+                    let res = try waitFor(text: text, gone: goneText, mode: mode, timeout: timeout, timeoutMs: timeoutMs, intervalMs: intervalMs)
+                    if res["ok"] as? Bool != true {
+                        stoppedReason = (res["stopped_reason"] as? String) ?? "timeout"
+                        stepSummary["ok"] = false
+                        stepSummary["stopped_reason"] = stoppedReason
+                        stepResults.append(stepSummary)
+                        failed = "step \(index + 1) (wait_for): \((res["failed"] as? String) ?? "timed out")"
+                        break
+                    }
+                    stepSummary["matched"] = true
+                    sameAsBefore = true
                 case "scroll":
                     let line: String
                     if let to = step["to"] as? String, !to.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -638,6 +724,101 @@ final class Acts {
                     label = line
                     Pill.say("working", Pill.words(for: line))
                     note = try perform(line)
+                case "swipe":
+                    let dir = step["direction"] as? String
+                    let fromTarget = (step["from"] as? String) ?? (step["target"] as? String)
+                    let fromX = (step["from_x"] as? NSNumber)?.intValue ?? (step["x"] as? NSNumber)?.intValue
+                    let fromY = (step["from_y"] as? NSNumber)?.intValue ?? (step["y"] as? NSNumber)?.intValue
+                    let toTarget = step["to"] as? String
+                    let toX = (step["to_x"] as? NSNumber)?.intValue
+                    let toY = (step["to_y"] as? NSNumber)?.intValue
+                    let dur = (step["duration"] as? NSNumber)?.doubleValue ?? (step["seconds"] as? NSNumber)?.doubleValue
+                    label = "swipe \(dir ?? "custom")"
+                    Pill.say("working", "Swiping")
+                    let res = try dragAction(from: fromTarget, fromX: fromX, fromY: fromY, to: toTarget, toX: toX, toY: toY, direction: dir, duration: dur, swipe: true, frame: nil)
+                    if res["ok"] as? Bool != true {
+                        stoppedReason = (res["stopped_reason"] as? String) ?? "step_failed"
+                        stepSummary["ok"] = false
+                        stepSummary["stopped_reason"] = stoppedReason
+                        stepResults.append(stepSummary)
+                        failed = "step \(index + 1) (swipe): \((res["failed"] as? String) ?? "failed")"
+                        break
+                    }
+                case "read_value":
+                    let target = step["target"] as? String
+                    let x = (step["x"] as? NSNumber)?.intValue
+                    let y = (step["y"] as? NSNumber)?.intValue
+                    let maxChars = (step["max_chars"] as? NSNumber)?.intValue
+                    label = "read_value \(target ?? "focused")"
+                    let res = try readValueAction(target: target, x: x, y: y, maxChars: maxChars)
+                    if res["ok"] as? Bool != true {
+                        stoppedReason = (res["stopped_reason"] as? String) ?? "step_failed"
+                        stepSummary["ok"] = false
+                        stepSummary["stopped_reason"] = stoppedReason
+                        stepResults.append(stepSummary)
+                        failed = "step \(index + 1) (read_value): \((res["failed"] as? String) ?? "failed")"
+                        break
+                    }
+                    stepSummary["value"] = res["value"]
+                    stepSummary["length"] = res["length"]
+                    sameAsBefore = true
+                case "assert_screen":
+                    let mustContain = step["must_contain"] as? [String] ?? []
+                    let mustNotContain = step["must_not_contain"] as? [String] ?? []
+                    let expectedApp = step["expected_app"] as? String
+                    label = "assert_screen"
+                    let res = try assertScreenAction(mustContain: mustContain, mustNotContain: mustNotContain, expectedApp: expectedApp)
+                    if res["ok"] as? Bool != true || res["passed"] as? Bool != true {
+                        stoppedReason = (res["stopped_reason"] as? String) ?? "assert_failed"
+                        let fails = res["failed_checks"] as? [String] ?? ["assertion failed"]
+                        stepSummary["ok"] = false
+                        stepSummary["passed"] = false
+                        stepSummary["failed_checks"] = fails
+                        stepSummary["stopped_reason"] = stoppedReason
+                        stepResults.append(stepSummary)
+                        failed = "step \(index + 1) (assert_screen): \(fails.joined(separator: "; "))"
+                        break
+                    }
+                    stepSummary["passed"] = true
+                    stepSummary["checks_run"] = res["checks_run"]
+                    sameAsBefore = true
+                case "screen_delta":
+                    let since = (step["since_frame"] as? String) ?? beforeFrame
+                    let maxLines = (step["max_lines"] as? NSNumber)?.intValue
+                    label = "screen_delta \(since)"
+                    let res = try screenDeltaAction(sinceFrame: since, maxLines: maxLines)
+                    if res["ok"] as? Bool != true {
+                        stoppedReason = (res["stopped_reason"] as? String) ?? "step_failed"
+                        stepSummary["ok"] = false
+                        stepResults.append(stepSummary)
+                        failed = "step \(index + 1) (screen_delta): failed"
+                        break
+                    }
+                    stepSummary["mode"] = res["mode"]
+                    stepSummary["token_savings_pct"] = res["token_savings_pct"]
+                    sameAsBefore = true
+                case "home":
+                    label = "home"
+                    Pill.say("working", "Going home")
+                    let res = try homeAction(frame: nil)
+                    if res["ok"] as? Bool != true {
+                        stoppedReason = (res["stopped_reason"] as? String) ?? "step_failed"
+                        stepSummary["ok"] = false
+                        stepResults.append(stepSummary)
+                        failed = "step \(index + 1) (home): \((res["failed"] as? String) ?? "failed")"
+                        break
+                    }
+                case "edge_back":
+                    label = "edge_back"
+                    Pill.say("working", "Going back")
+                    let res = try edgeBackAction(frame: nil)
+                    if res["ok"] as? Bool != true {
+                        stoppedReason = (res["stopped_reason"] as? String) ?? "step_failed"
+                        stepSummary["ok"] = false
+                        stepResults.append(stepSummary)
+                        failed = "step \(index + 1) (edge_back): \((res["failed"] as? String) ?? "failed")"
+                        break
+                    }
                 case "wait":
                     let secs = min(max((step["seconds"] as? NSNumber)?.doubleValue ?? 0.5, 0.0), 10.0)
                     label = String(format: "wait %.2f", secs)
@@ -666,21 +847,27 @@ final class Acts {
                 default:
                     throw ActError(why: "unsupported batch op \(op)")
                 }
+                if failed != nil { break }
                 if let note, !note.isEmpty { notes.append(note) }
-                if op != "wait" { actedAt = Date() }
+                if !sameAsBefore && op != "wait" { actedAt = Date() }
                 if !sameAsBefore { screen.acted() }
                 if let issue = issues.first { throw ActError(why: issue) }
                 mirror()
                 done.append(label)
                 completed += 1
-                if index + 1 < steps.count {
-                    if !sameAsBefore && op != "wait" {
-                        still(within: 0.45, every: 0.05)
-                    }
-                    let mid = try screen.read()
+                let mid: View
+                if !sameAsBefore && op != "wait" && index + 1 < steps.count {
+                    still(within: 0.45, every: 0.05)
+                    mid = try screen.read()
                     screen.keep(mid)
+                } else {
+                    mid = try screen.justRead() ?? screen.read()
+                }
+                stepSummary["frame_id"] = mid.frameID
+                stepResults.append(stepSummary)
+                if index + 1 < steps.count {
                     stepFrames.append(mid.frameID)
-                    if stopOnDrift, ["type", "scroll", "wait"].contains(op), mid.bundle != bundleBefore {
+                    if stopOnDrift, ["type", "scroll", "wait", "press_keys"].contains(op), mid.bundle != bundleBefore {
                         stoppedReason = "drift"
                         failed = "step \(index + 1) (\(op)): screen drifted from \(bundleBefore) to \(mid.bundle)"
                         break
@@ -691,17 +878,19 @@ final class Acts {
                 if stoppedReason == nil {
                     stoppedReason = error.why.contains("asking its owner") ? "permission_alert" : "step_failed"
                 }
+                stepResults.append(["step_index": index, "op": op, "ok": false, "stopped_reason": stoppedReason ?? "step_failed"])
                 failed = "step \(index + 1) (\(op)): \(error.why)"
                 break
             } catch {
                 stoppedReason = stoppedReason ?? "step_failed"
+                stepResults.append(["step_index": index, "op": op, "ok": false, "stopped_reason": stoppedReason ?? "step_failed"])
                 failed = "step \(index + 1) (\(op)): \(error.localizedDescription)"
                 break
             }
         }
 
         let acted = Date()
-        let after = try (unmoved || sameAsBefore || stopRequested() ? screen.justRead() ?? screen.read() : settled(since: acted, before: initial))
+        let after = try (unmoved || sameAsBefore || stopRequested() || failed != nil ? screen.justRead() ?? screen.read() : settled(since: acted, before: initial))
         screen.deliver(after)
         stepFrames.append(after.frameID)
         let changed = after.frameID != beforeFrame || after.lines != initial.lines || after.bundle != initial.bundle
@@ -710,7 +899,9 @@ final class Acts {
             "completed_steps": completed,
             "total_steps": steps.count,
             "done": done,
+            "step_results": stepResults,
             "frame": after.frameID,
+            "frame_id": after.frameID,
             "before_frame": beforeFrame,
             "changed": changed,
             "step_frames": stepFrames,
@@ -725,6 +916,74 @@ final class Acts {
         if reel.count > 2 { reply["frames"] = reel.count }
         if let moved { reply["moved"] = moved; self.moved = nil }
         return reply
+    }
+
+    /// Lightweight focused-input probe (`POST /focused_input`):
+    /// returns `{has_focus, kind, label, is_secure, value, rect, frame_id}` with fail-closed
+    /// `[masked]` on `isSecureTextEntry` and `0 ms` `stopRequested()`.
+    func focusedInputAction(frame: String? = nil) throws -> [String: Any] {
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "has_focus": false,
+                "stopped_reason": "stopped",
+                "failed": "focused_input: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.acted()
+        let view = try screen.read()
+        screen.keep(view)
+        let beforeFrame = view.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "has_focus": false,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "before_frame": expected,
+                "failed": "focused_input: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if let focused = view.focus {
+            let isSecure = focused.secure || focused.kind == "securefield"
+            let safeValue = isSecure ? "[masked]" : String(focused.value.prefix(2_048))
+            let r = focused.frame
+            return [
+                "ok": true,
+                "has_focus": true,
+                "kind": focused.kind,
+                "label": String(focused.name.prefix(120)),
+                "is_secure": isSecure,
+                "value": safeValue,
+                "element_id": focused.id,
+                "rect": [Int(r.minX.rounded()), Int(r.minY.rounded()), Int(r.width.rounded()), Int(r.height.rounded())],
+                "keyboard": view.keyboard,
+                "bundle": view.bundle,
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+        return [
+            "ok": true,
+            "has_focus": false,
+            "kind": "",
+            "label": "",
+            "is_secure": false,
+            "value": "",
+            "rect": [0, 0, 0, 0],
+            "keyboard": view.keyboard,
+            "bundle": view.bundle,
+            "frame": beforeFrame,
+            "frame_id": beforeFrame,
+            "ms": ms(start, Date()),
+        ]
     }
 
     /// Desktop-parity bounded on-device `wait_for` (`POST /wait_for`):
@@ -1057,6 +1316,351 @@ final class Acts {
             "frame_id": view.frameID,
             "frame": view.frameID,
             "masked_secure_fields": maskedSecure,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    private static let safeAppUrlSchemes: Set<String> = [
+        "shortcuts", "calshow", "mobilenotes", "music", "podcasts",
+        "maps", "weather", "x-apple-reminderkit", "photos-redirect",
+        "applenews", "books", "clock-alarm", "clock-timer", "pilotremote",
+    ]
+
+    private static func isBlockedIPv4(_ o0: UInt8, _ o1: UInt8) -> Bool {
+        if o0 == 0 || o0 == 10 || o0 == 127 || o0 >= 224 { return true }
+        if o0 == 169 && o1 == 254 { return true }
+        if o0 == 172 && (16...31).contains(o1) { return true }
+        if o0 == 192 && o1 == 168 { return true }
+        if o0 == 100 && (64...127).contains(o1) { return true }
+        return false
+    }
+
+    private static func parseIPv4Token(_ part: Substring) -> UInt32? {
+        guard !part.isEmpty else { return nil }
+        if part.hasPrefix("0x") || part.hasPrefix("0X") {
+            return UInt32(part.dropFirst(2), radix: 16)
+        }
+        if part.count > 1 && part.hasPrefix("0") {
+            return UInt32(part.dropFirst(), radix: 8)
+        }
+        return UInt32(part, radix: 10)
+    }
+
+    private static func isBlockedNumericIPv4Host(_ host: Substring) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...4).contains(parts.count) else { return false }
+        var nums: [UInt32] = []
+        nums.reserveCapacity(parts.count)
+        for p in parts {
+            guard let v = parseIPv4Token(p) else { return false }
+            nums.append(v)
+        }
+        let addr: UInt32
+        switch nums.count {
+        case 1:
+            addr = nums[0]
+        case 2:
+            guard nums[0] <= 0xff, nums[1] <= 0xff_ffff else { return true }
+            addr = (nums[0] << 24) | nums[1]
+        case 3:
+            guard nums[0] <= 0xff, nums[1] <= 0xff, nums[2] <= 0xffff else { return true }
+            addr = (nums[0] << 24) | (nums[1] << 16) | nums[2]
+        case 4:
+            guard nums.allSatisfy({ $0 <= 0xff }) else { return true }
+            addr = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+        default:
+            return true
+        }
+        let o0 = UInt8((addr >> 24) & 0xff)
+        let o1 = UInt8((addr >> 16) & 0xff)
+        return isBlockedIPv4(o0, o1)
+    }
+
+    private static func isBlockedIPv6Literal(_ inner: String) -> Bool {
+        if inner.isEmpty || inner.contains("%") { return true }
+        var addr = in6_addr()
+        let rc = inner.withCString { cstr in
+            inet_pton(AF_INET6, cstr, &addr)
+        }
+        guard rc == 1 else { return true }
+        let b: [UInt8] = withUnsafeBytes(of: &addr) { Array($0) }
+        guard b.count == 16 else { return true }
+        let allZero = b.allSatisfy { $0 == 0 }
+        let isLoopback = b[0..<15].allSatisfy { $0 == 0 } && b[15] == 1
+        if allZero || isLoopback { return true }
+        // Link-local fe80::/10, ULA fc00::/7, Multicast ff00::/8
+        if b[0] == 0xfe && (b[1] & 0xc0) == 0x80 { return true }
+        if (b[0] & 0xfe) == 0xfc { return true }
+        if b[0] == 0xff { return true }
+        // IPv4-mapped ::ffff:a.b.c.d or deprecated IPv4-compatible ::a.b.c.d
+        let first10Zero = b[0..<10].allSatisfy { $0 == 0 }
+        let isV4Mapped = first10Zero && b[10] == 0xff && b[11] == 0xff
+        let isV4Compat = first10Zero && b[10] == 0x00 && b[11] == 0x00
+        if isV4Mapped || isV4Compat {
+            return isBlockedIPv4(b[12], b[13])
+        }
+        return false
+    }
+
+    /// Strict fail-closed URL validator for `POST /open_url`.
+    /// Allows ONLY `https://` to public non-private hosts or explicit safe app schemes;
+    /// blocks `file://`, `javascript:`, `data:`, `tel:`, `sms:`, `facetime:`, `mailto:`,
+    /// `itms-services://`, cleartext `http://`, and private/loopback/metadata IPv4+IPv6 hosts.
+    static func validateSafeOpenURL(_ raw: String) -> (url: URL, scheme: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 2_048 else { return nil }
+        if trimmed.utf8.contains(where: { $0 <= 0x20 || $0 == 0x7f }) { return nil }
+        guard let colon = trimmed.firstIndex(of: ":") else { return nil }
+        let scheme = trimmed[..<colon].lowercased()
+        guard !scheme.isEmpty else { return nil }
+        if scheme == "https" {
+            let afterScheme = trimmed[trimmed.index(after: colon)...]
+            guard afterScheme.hasPrefix("//") else { return nil }
+            let rest = afterScheme.dropFirst(2)
+            let authority = rest.split(whereSeparator: { $0 == "/" || $0 == "?" || $0 == "#" }).first ?? ""
+            guard !authority.isEmpty, !authority.contains("@") else { return nil }
+            if authority.hasPrefix("[") {
+                guard let close = authority.firstIndex(of: "]") else { return nil }
+                let afterBracket = authority[authority.index(after: close)...]
+                if !afterBracket.isEmpty {
+                    guard afterBracket.hasPrefix(":"),
+                          let port = Int(afterBracket.dropFirst()), (1...65_535).contains(port) else { return nil }
+                }
+                let inner = String(authority[authority.index(after: authority.startIndex)..<close])
+                if isBlockedIPv6Literal(inner) { return nil }
+            } else {
+                let hostPort = authority.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+                if hostPort.count == 2 {
+                    guard let port = Int(hostPort[1]), (1...65_535).contains(port) else { return nil }
+                }
+                let host = hostPort[0].lowercased()
+                guard !host.isEmpty,
+                      host != "localhost",
+                      !host.hasSuffix(".localhost"),
+                      !host.hasSuffix(".local"),
+                      !host.hasSuffix(".internal"),
+                      !host.hasSuffix(".ts.net"),
+                      !host.hasPrefix("."),
+                      !host.hasSuffix("."),
+                      !host.contains("..") else { return nil }
+                if isBlockedNumericIPv4Host(Substring(host)) { return nil }
+                guard host.contains(".") else { return nil }
+            }
+            guard let url = URL(string: trimmed) else { return nil }
+            return (url, scheme)
+        }
+        guard safeAppUrlSchemes.contains(scheme) else { return nil }
+        guard let url = URL(string: trimmed) else { return nil }
+        return (url, scheme)
+    }
+
+    /// Fail-closed deep-link & public HTTPS URL launcher (`POST /open_url`).
+    func openUrlAction(url rawURL: String, frame: String? = nil) throws -> [String: Any] {
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "stopped_reason": "stopped",
+                "failed": "open_url: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+        guard let validated = Self.validateSafeOpenURL(rawURL) else {
+            return [
+                "ok": false,
+                "stopped_reason": "unsafe_url",
+                "failed": "open_url rejected unsafe scheme or private/loopback/metadata host",
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.acted()
+        let before = try screen.read()
+        screen.keep(before)
+        let beforeFrame = before.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "before_frame": expected,
+                "failed": "open_url: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if let asked = Risk.permission(before.openings) {
+            return [
+                "ok": false,
+                "stopped_reason": "permission_alert",
+                "frame": beforeFrame,
+                "failed": "permission alert open: \(asked.prefix(90))",
+                "ms": ms(start, Date()),
+            ]
+        }
+        XCUIDevice.shared.system.open(validated.url)
+        wait(0.4)
+        let after = try settled(since: Date(), before: before)
+        screen.keep(after)
+        screen.deliver(after)
+        return [
+            "ok": true,
+            "url": validated.url.absoluteString,
+            "scheme": validated.scheme,
+            "bundle": after.bundle,
+            "frame": after.frameID,
+            "frame_id": after.frameID,
+            "before_frame": beforeFrame,
+            "changed": after.frameID != beforeFrame || after.bundle != before.bundle,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    /// Bounded structured list/table row extractor (`POST /read_table`):
+    /// extracts up to `max_rows` (`1..=100`) rows (`row_index`, `label`, `value`, `selected`)
+    /// with fail-closed `isSecureTextEntry` masking (`[masked]`) and `0 ms` `stopRequested()`.
+    func readTableAction(maxRows rawMaxRows: Int?, frame: String? = nil) throws -> [String: Any] {
+        let maxRows = min(max(rawMaxRows ?? 50, 1), 100)
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "rows": [[String: Any]](),
+                "count": 0,
+                "stopped_reason": "stopped",
+                "failed": "read_table: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.acted()
+        let view = try screen.read()
+        screen.keep(view)
+        let beforeFrame = view.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "rows": [[String: Any]](),
+                "count": 0,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "before_frame": expected,
+                "failed": "read_table: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if let asked = Risk.permission(view.openings) {
+            return [
+                "ok": false,
+                "rows": [[String: Any]](),
+                "count": 0,
+                "stopped_reason": "permission_alert",
+                "frame": beforeFrame,
+                "failed": "permission alert open: \(asked.prefix(90))",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let visible = view.elements
+            .filter { !$0.helper && $0.center.y < view.floor }
+            .sorted { a, b in
+                if abs(a.frame.minY - b.frame.minY) > 10 { return a.frame.minY < b.frame.minY }
+                return a.frame.minX < b.frame.minX
+            }
+
+        var rows: [[String: Any]] = []
+        var maskedSecure = 0
+        var totalAvailable = 0
+
+        let cells = visible.filter { $0.kind == "cell" }
+        if !cells.isEmpty {
+            totalAvailable = cells.count
+            for (idx, cell) in cells.prefix(maxRows).enumerated() {
+                let children = visible.filter { $0.id != cell.id && cell.frame.insetBy(dx: -2, dy: -2).contains($0.center) }
+                let hasSecure = cell.secure || cell.kind == "securefield" || children.contains { $0.secure || $0.kind == "securefield" }
+                if hasSecure { maskedSecure += 1 }
+                let label = !cell.name.isEmpty
+                    ? String(cell.name.prefix(120))
+                    : String((children.first(where: { !$0.name.isEmpty })?.name ?? "").prefix(120))
+                let rawVal: String
+                if hasSecure {
+                    rawVal = "[masked]"
+                } else if !cell.value.isEmpty {
+                    rawVal = String(cell.value.prefix(200))
+                } else {
+                    rawVal = String((children.first(where: { !$0.value.isEmpty })?.value ?? "").prefix(200))
+                }
+                let lowVal = rawVal.lowercased()
+                let selected = cell.focused || ["1", "true", "on", "selected", "checked"].contains(lowVal)
+                var row: [String: Any] = [
+                    "row_index": idx,
+                    "label": label,
+                    "value": rawVal,
+                    "selected": selected,
+                    "kind": cell.kind,
+                    "element_id": cell.id,
+                    "rect": [Int(cell.frame.minX.rounded()), Int(cell.frame.minY.rounded()), Int(cell.frame.width.rounded()), Int(cell.frame.height.rounded())],
+                ]
+                if hasSecure { row["secure"] = true }
+                rows.append(row)
+            }
+        } else {
+            // Group non-cell visible elements into logical Y-band rows (e.g., UIScrollView lists or forms).
+            var bands: [[Element]] = []
+            for el in visible {
+                let isSec = el.secure || el.kind == "securefield"
+                if el.name.isEmpty && el.value.isEmpty && !isSec { continue }
+                if let last = bands.last, let anchor = last.first, abs(anchor.center.y - el.center.y) <= 14 {
+                    bands[bands.count - 1].append(el)
+                } else {
+                    bands.append([el])
+                }
+            }
+            totalAvailable = bands.count
+            for (idx, band) in bands.prefix(maxRows).enumerated() {
+                let primary = band[0]
+                let hasSecure = band.contains { $0.secure || $0.kind == "securefield" }
+                if hasSecure { maskedSecure += 1 }
+                let label = !primary.name.isEmpty
+                    ? String(primary.name.prefix(120))
+                    : (hasSecure ? "[masked]" : String(primary.value.prefix(120)))
+                let rawVal: String
+                if hasSecure {
+                    rawVal = "[masked]"
+                } else if !primary.value.isEmpty {
+                    rawVal = String(primary.value.prefix(200))
+                } else if band.count > 1 {
+                    let secondary = band.dropFirst().compactMap { $0.name.isEmpty ? $0.value : $0.name }.filter { !$0.isEmpty }
+                    rawVal = String(secondary.joined(separator: " | ").prefix(200))
+                } else {
+                    rawVal = ""
+                }
+                let lowVal = rawVal.lowercased()
+                let selected = band.contains(where: \.focused) || (primary.kind == "switch" && ["1", "true", "on"].contains(lowVal))
+                var row: [String: Any] = [
+                    "row_index": idx,
+                    "label": label,
+                    "value": rawVal,
+                    "selected": selected,
+                    "kind": primary.kind,
+                    "element_id": primary.id,
+                    "rect": [Int(primary.frame.minX.rounded()), Int(primary.frame.minY.rounded()), Int(primary.frame.width.rounded()), Int(primary.frame.height.rounded())],
+                ]
+                if hasSecure { row["secure"] = true }
+                rows.append(row)
+            }
+        }
+
+        return [
+            "ok": true,
+            "rows": rows,
+            "count": rows.count,
+            "truncated": totalAvailable > rows.count,
+            "masked_secure_fields": maskedSecure,
+            "bundle": view.bundle,
+            "frame": beforeFrame,
+            "frame_id": beforeFrame,
             "ms": ms(start, Date()),
         ]
     }
@@ -2629,5 +3233,1515 @@ final class Acts {
         }
         // Beside another app, the one in front is still the left one. Read the one just opened.
         if screen.last?.halves.isEmpty == false { screen.aim = what }
+    }
+
+    /// Queries iOS application lifecycle state (`POST /app_state`) with strict reverse-DNS
+    /// validation and `0 ms` `stopRequested()`.
+    func appStateAction(bundleID rawBundleID: String) throws -> [String: Any] {
+        let start = Date()
+        let cleanID = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidReverseDNSBundleID(cleanID) else {
+            return [
+                "ok": false,
+                "stopped_reason": "invalid_bundle_id",
+                "failed": "app_state rejected invalid reverse-DNS bundle_id",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if stopRequested() {
+            return [
+                "ok": false,
+                "bundle_id": cleanID,
+                "stopped_reason": "stopped",
+                "failed": "app_state: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.acted()
+        let view = try screen.read()
+        screen.keep(view)
+        let activeBundle = view.bundle
+        let stateName: String
+        if activeBundle == cleanID {
+            stateName = "running_foreground"
+        } else {
+            let app = XCUIApplication(bundleIdentifier: cleanID)
+            switch app.state {
+            case .runningForeground:
+                stateName = "running_foreground"
+            case .runningBackground, .runningBackgroundSuspended:
+                stateName = "running_background"
+            default:
+                stateName = "not_running"
+            }
+        }
+        return [
+            "ok": true,
+            "bundle_id": cleanID,
+            "state": stateName,
+            "active_bundle_id": activeBundle,
+            "frame": view.frameID,
+            "frame_id": view.frameID,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    /// Fail-closed destructive alert button classifier shared by `read_alerts` and `dismiss_alert`.
+    /// Flags Delete, Erase, Reset, Remove, Sign Out, Pay, Buy, Purchase, Allow Always, and related
+    /// irreversible/committing actions.
+    static func isDestructiveAlertButton(_ rawLabel: String) -> Bool {
+        let low = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !low.isEmpty else { return false }
+        let phrases = [
+            "sign out",
+            "log out",
+            "allow always",
+            "always allow",
+            "send money",
+            "confirm payment",
+        ]
+        if phrases.contains(where: { low.contains($0) }) { return true }
+        let words = low.split { ch in
+            !(ch.isASCII && (ch.isLetter || ch.isNumber))
+        }.map(String.init)
+        let blockedWords: Set<String> = [
+            "delete", "erase", "reset", "remove", "signout", "logout",
+            "pay", "buy", "purchase", "wipe", "format", "destroy",
+            "permanently", "revoke", "deactivate", "transfer", "subscribe",
+        ]
+        return words.contains(where: { blockedWords.contains($0) })
+    }
+
+    private func locateVisibleAlert(activeBundle: String) -> (element: XCUIElement, source: String)? {
+        let sb = XCUIApplication(bundleIdentifier: Screen.springboard)
+        let sbAlert = sb.alerts.firstMatch
+        if sbAlert.exists { return (sbAlert, "springboard") }
+        let sbSheet = sb.sheets.firstMatch
+        if sbSheet.exists { return (sbSheet, "springboard") }
+        let app = XCUIApplication(bundleIdentifier: activeBundle)
+        let appAlert = app.alerts.firstMatch
+        if appAlert.exists { return (appAlert, "app") }
+        let appSheet = app.sheets.firstMatch
+        if appSheet.exists { return (appSheet, "app") }
+        return nil
+    }
+
+    /// Safe Alert Inspector (`POST /read_alerts`): inspects visible system/app alerts & sheets,
+    /// scrubbing secrets from title/message and flagging destructive buttons fail-closed.
+    func readAlertsAction(frame: String? = nil) throws -> [String: Any] {
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "has_alert": false,
+                "buttons": [[String: Any]](),
+                "stopped_reason": "stopped",
+                "failed": "read_alerts: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.acted()
+        let view = try screen.read()
+        screen.keep(view)
+        let beforeFrame = view.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "has_alert": false,
+                "buttons": [[String: Any]](),
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "before_frame": expected,
+                "failed": "read_alerts: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        guard let found = locateVisibleAlert(activeBundle: view.bundle) else {
+            return [
+                "ok": true,
+                "has_alert": false,
+                "source": "none",
+                "title": "",
+                "message": "",
+                "buttons": [[String: Any]](),
+                "has_destructive_buttons": false,
+                "bundle": view.bundle,
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let alertEl = found.element
+        let rawTitle = alertEl.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        var msgParts: [String] = []
+        for st in alertEl.staticTexts.allElementsBoundByIndex.prefix(12) {
+            let txt = st.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !txt.isEmpty && txt != rawTitle && !msgParts.contains(txt) {
+                msgParts.append(txt)
+            }
+        }
+        let rawMessage = msgParts.joined(separator: " ")
+        let safeTitle = String(Self.redactClipboardSecrets(rawTitle).text.prefix(120))
+        let safeMessage = String(Self.redactClipboardSecrets(rawMessage).text.prefix(320))
+        let isSystemPerm = found.source == "springboard"
+            && Risk.permission([rawTitle, rawMessage].filter { !$0.isEmpty }) != nil
+
+        var buttons: [[String: Any]] = []
+        var anyDestructive = false
+        for btn in alertEl.buttons.allElementsBoundByIndex.prefix(12) {
+            let lbl = btn.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !lbl.isEmpty else { continue }
+            let permAllow = isSystemPerm && lbl.lowercased().contains("allow")
+            let destructive = Self.isDestructiveAlertButton(lbl) || permAllow
+            if destructive { anyDestructive = true }
+            buttons.append([
+                "label": String(lbl.prefix(80)),
+                "is_destructive": destructive,
+                "enabled": btn.isEnabled,
+            ])
+        }
+
+        return [
+            "ok": true,
+            "has_alert": true,
+            "source": found.source,
+            "title": safeTitle,
+            "message": safeMessage,
+            "buttons": buttons,
+            "has_destructive_buttons": anyDestructive,
+            "bundle": view.bundle,
+            "frame": beforeFrame,
+            "frame_id": beforeFrame,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    /// Safe Alert Dismisser (`POST /dismiss_alert`): taps ONLY an explicitly named non-destructive
+    /// button on a visible alert, fail-closed refusing destructive labels (`destructive_alert_blocked`),
+    /// stale frames, and `0 ms` `stopRequested()`.
+    func dismissAlertAction(button rawButton: String, frame: String? = nil) throws -> [String: Any] {
+        let start = Date()
+        let wanted = rawButton.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !wanted.isEmpty else {
+            return [
+                "ok": false,
+                "dismissed": false,
+                "stopped_reason": "invalid_params",
+                "failed": "dismiss_alert needs a non-empty button label",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if Self.isDestructiveAlertButton(wanted) {
+            return [
+                "ok": false,
+                "dismissed": false,
+                "button": String(wanted.prefix(80)),
+                "stopped_reason": "destructive_alert_blocked",
+                "failed": "dismiss_alert refused destructive button \"\(wanted.prefix(40))\"",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if stopRequested() {
+            return [
+                "ok": false,
+                "dismissed": false,
+                "button": String(wanted.prefix(80)),
+                "stopped_reason": "stopped",
+                "failed": "dismiss_alert: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        screen.acted()
+        let initial = try screen.read()
+        screen.keep(initial)
+        let beforeFrame = initial.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "dismissed": false,
+                "button": String(wanted.prefix(80)),
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "before_frame": expected,
+                "failed": "dismiss_alert: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        guard let found = locateVisibleAlert(activeBundle: initial.bundle) else {
+            return [
+                "ok": false,
+                "dismissed": false,
+                "button": String(wanted.prefix(80)),
+                "stopped_reason": "no_alert",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "failed": "dismiss_alert: no visible alert or sheet",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let alertEl = found.element
+        let wantedNorm = Self.plain(wanted)
+        guard let matched = alertEl.buttons.allElementsBoundByIndex.first(where: {
+            Self.plain($0.label.trimmingCharacters(in: .whitespacesAndNewlines)) == wantedNorm
+        }) else {
+            return [
+                "ok": false,
+                "dismissed": false,
+                "button": String(wanted.prefix(80)),
+                "source": found.source,
+                "stopped_reason": "button_not_found",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "failed": "dismiss_alert: button \"\(wanted.prefix(40))\" not found on visible alert",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let matchedLabel = matched.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSystemPerm = found.source == "springboard"
+            && Risk.permission([alertEl.label]) != nil
+        if Self.isDestructiveAlertButton(matchedLabel) || (isSystemPerm && matchedLabel.lowercased().contains("allow")) {
+            return [
+                "ok": false,
+                "dismissed": false,
+                "button": String(matchedLabel.prefix(80)),
+                "source": found.source,
+                "stopped_reason": "destructive_alert_blocked",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "failed": "dismiss_alert refused destructive or permission-granting button \"\(matchedLabel.prefix(40))\"",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        if stopRequested() {
+            return [
+                "ok": false,
+                "dismissed": false,
+                "button": String(matchedLabel.prefix(80)),
+                "stopped_reason": "stopped",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "failed": "dismiss_alert: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        Pill.say("working", "Dismissing alert")
+        matched.tap()
+        screen.acted()
+        still(within: 0.5, every: 0.06)
+        let dismissed = !alertEl.exists
+        let after = try screen.read()
+        screen.keep(after)
+        screen.deliver(after)
+        return [
+            "ok": true,
+            "dismissed": dismissed,
+            "button": String(matchedLabel.prefix(80)),
+            "source": found.source,
+            "bundle": after.bundle,
+            "frame": after.frameID,
+            "frame_id": after.frameID,
+            "before_frame": beforeFrame,
+            "changed": after.frameID != beforeFrame || dismissed,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    /// Fail-closed sensitivity classifier for semantic iOS controls (`read_controls` & `set_control`).
+    /// Flags security, biometric, privacy, payment, and destructive reset toggles.
+    static func isSensitiveControlLabel(_ rawLabel: String) -> Bool {
+        let low = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !low.isEmpty else { return false }
+        let phrases = [
+            "face id", "touch id", "two-factor", "two factor",
+            "apple pay", "credit card", "sign out", "log out",
+        ]
+        if phrases.contains(where: { low.contains($0) }) { return true }
+        let words = low.split { ch in !(ch.isASCII && (ch.isLetter || ch.isNumber)) }.map(String.init)
+        let sensitiveWords: Set<String> = [
+            "passcode", "password", "erase", "reset", "wallet",
+            "payment", "pay", "2fa", "privacy", "location",
+            "biometric", "keychain", "security", "autofill", "bank",
+        ]
+        return words.contains(where: { sensitiveWords.contains($0) })
+    }
+
+    private static func normalizedControlKind(_ kind: String) -> String? {
+        switch kind {
+        case "switch": return "switch"
+        case "slider": return "slider"
+        case "segments", "segmented": return "segmented"
+        case "stepper": return "stepper"
+        default: return nil
+        }
+    }
+
+    private static func parseSliderUnit(_ raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasSuffix("%"), let pct = Double(trimmed.dropLast().trimmingCharacters(in: .whitespaces)) {
+            return min(max(pct / 100.0, 0.0), 1.0)
+        }
+        if let v = Double(trimmed), v.isFinite {
+            return v > 1.0 && v <= 100.0 ? min(max(v / 100.0, 0.0), 1.0) : min(max(v, 0.0), 1.0)
+        }
+        return nil
+    }
+
+    private func liveControlElement(kind: String, element: Element, in app: XCUIApplication) -> XCUIElement? {
+        let query: XCUIElementQuery
+        switch kind {
+        case "switch": query = app.switches
+        case "slider": query = app.sliders
+        case "segmented": query = app.segmentedControls
+        case "stepper": query = app.steppers
+        default: return nil
+        }
+        let all = query.allElementsBoundByIndex.prefix(24)
+        if let hit = all.first(where: { $0.frame.insetBy(dx: -6, dy: -6).contains(element.center) }) {
+            return hit
+        }
+        if !element.name.isEmpty {
+            let norm = Self.plain(element.name)
+            if let hit = all.first(where: {
+                Self.plain($0.label) == norm || Self.plain($0.identifier) == norm
+            }) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    /// Semantic Controls Reader (`POST /read_controls`):
+    /// lists visible `switch`, `slider`, `segmented`, and `stepper` controls with
+    /// `{element_id, label, kind, value, enabled, rect, is_sensitive}` + `0 ms` `stopRequested()`.
+    func readControlsAction(frame: String? = nil) throws -> [String: Any] {
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "controls": [[String: Any]](),
+                "count": 0,
+                "stopped_reason": "stopped",
+                "failed": "read_controls: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.acted()
+        let view = try screen.read()
+        screen.keep(view)
+        let beforeFrame = view.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "controls": [[String: Any]](),
+                "count": 0,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "before_frame": expected,
+                "failed": "read_controls: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if let asked = Risk.permission(view.openings) {
+            return [
+                "ok": false,
+                "controls": [[String: Any]](),
+                "count": 0,
+                "stopped_reason": "permission_alert",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "failed": "permission alert open: \(asked.prefix(90))",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let app = XCUIApplication(bundleIdentifier: screen.aim ?? view.bundle)
+        var controls: [[String: Any]] = []
+        var sensitiveCount = 0
+
+        for el in view.elements where !el.helper && el.center.y < view.floor {
+            guard let normKind = Self.normalizedControlKind(el.kind) else { continue }
+            let enabled = !el.line.contains("[disabled]")
+            let safeLabel = String(Self.redactClipboardSecrets(el.name).text.prefix(120))
+            let sensitive = el.secure || Self.isSensitiveControlLabel(el.name) || Self.isSensitiveControlLabel(el.identifier)
+            if sensitive { sensitiveCount += 1 }
+            var valStr = el.secure ? "[masked]" : String(Self.redactClipboardSecrets(el.value).text.prefix(120))
+            var segments: [String]? = nil
+
+            if normKind == "segmented", let segEl = liveControlElement(kind: "segmented", element: el, in: app) {
+                let btns = segEl.buttons.allElementsBoundByIndex.prefix(12)
+                let labels = btns.map { $0.label.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                if !labels.isEmpty { segments = labels }
+                if let sel = btns.first(where: { $0.isSelected }) {
+                    valStr = String(sel.label.prefix(80))
+                }
+            } else if normKind == "switch" {
+                let lowV = valStr.lowercased()
+                if lowV == "1" || lowV == "true" || lowV == "on" {
+                    valStr = "on"
+                } else if lowV == "0" || lowV == "false" || lowV == "off" {
+                    valStr = "off"
+                }
+            }
+
+            let r = el.frame
+            var item: [String: Any] = [
+                "element_id": el.id,
+                "label": safeLabel,
+                "kind": normKind,
+                "value": valStr,
+                "enabled": enabled,
+                "rect": [
+                    Int(r.origin.x.rounded()),
+                    Int(r.origin.y.rounded()),
+                    Int(r.size.width.rounded()),
+                    Int(r.size.height.rounded()),
+                ],
+                "center": [Int(el.center.x.rounded()), Int(el.center.y.rounded())],
+                "is_sensitive": sensitive,
+            ]
+            if let segments { item["segments"] = segments }
+            controls.append(item)
+        }
+
+        return [
+            "ok": true,
+            "controls": controls,
+            "count": controls.count,
+            "sensitive_count": sensitiveCount,
+            "bundle": view.bundle,
+            "frame": beforeFrame,
+            "frame_id": beforeFrame,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    /// Semantic Control Setter (`POST /set_control`):
+    /// sets `switch` (`on`/`off`), `slider` (`0.0..=1.0`), `segmented` (segment label), or
+    /// `stepper` (`increment`/`decrement`) with post-action readback verification; fail-closed
+    /// refuses sensitive controls (`sensitive_control_blocked`), stale frame, `permission_alert`,
+    /// `guardReturn()`, and `0 ms` `stopRequested()`.
+    func setControlAction(
+        elementID: Int?,
+        target rawTarget: String?,
+        rawValue: Any?,
+        stepperAction rawAction: String?,
+        frame: String? = nil
+    ) throws -> [String: Any] {
+        let start = Date()
+        if let t = rawTarget, Self.isSensitiveControlLabel(t) {
+            return [
+                "ok": false,
+                "stopped_reason": "sensitive_control_blocked",
+                "failed": "set_control refused sensitive control \"\(t.prefix(40))\"",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if stopRequested() {
+            return [
+                "ok": false,
+                "stopped_reason": "stopped",
+                "failed": "set_control: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        clearMarks()
+        screen.acted()
+        let initial = try screen.read()
+        screen.keep(initial)
+        let beforeFrame = initial.frameID
+
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "before_frame": expected,
+                "failed": "set_control: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if let asked = Risk.permission(initial.openings) {
+            return [
+                "ok": false,
+                "stopped_reason": "permission_alert",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "failed": "permission alert open: \(asked.prefix(90))",
+                "ms": ms(start, Date()),
+            ]
+        }
+        try guardReturn()
+
+        let visibleControls = initial.elements.filter { !$0.helper && Self.normalizedControlKind($0.kind) != nil }
+        let matched: Element?
+        if let eid = elementID {
+            matched = visibleControls.first(where: { $0.id == eid })
+        } else if let clean = rawTarget?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty {
+            let norm = Self.plain(clean)
+            matched = visibleControls.first(where: { Self.plain($0.name) == norm || Self.plain($0.identifier) == norm })
+                ?? visibleControls.first(where: { Self.plain($0.name).contains(norm) || Self.plain($0.identifier).contains(norm) })
+        } else {
+            return [
+                "ok": false,
+                "stopped_reason": "invalid_params",
+                "failed": "set_control needs element_id or target",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        guard let el = matched, let normKind = Self.normalizedControlKind(el.kind) else {
+            return [
+                "ok": false,
+                "stopped_reason": "control_not_found",
+                "failed": "set_control: matching switch/slider/segmented/stepper control not found",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        if el.secure || Self.isSensitiveControlLabel(el.name) || Self.isSensitiveControlLabel(el.identifier) {
+            return [
+                "ok": false,
+                "element_id": el.id,
+                "kind": normKind,
+                "label": String(el.name.prefix(80)),
+                "stopped_reason": "sensitive_control_blocked",
+                "failed": "set_control refused sensitive control \"\(el.name.prefix(40))\"",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        if el.line.contains("[disabled]") {
+            return [
+                "ok": false,
+                "element_id": el.id,
+                "kind": normKind,
+                "stopped_reason": "control_disabled",
+                "failed": "set_control: control \"\(el.name.prefix(40))\" is disabled",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let app = XCUIApplication(bundleIdentifier: screen.aim ?? initial.bundle)
+        var beforeVal = el.value
+        var afterVal = el.value
+        var verified = false
+
+        switch normKind {
+        case "switch":
+            let wantOn: Bool
+            if let b = rawValue as? Bool {
+                wantOn = b
+            } else if let s = rawValue as? String {
+                let low = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if ["on", "true", "1"].contains(low) { wantOn = true }
+                else if ["off", "false", "0"].contains(low) { wantOn = false }
+                else {
+                    return ["ok": false, "stopped_reason": "invalid_params", "failed": "switch value must be on/off or true/false", "frame": beforeFrame, "frame_id": beforeFrame, "ms": ms(start, Date())]
+                }
+            } else {
+                return ["ok": false, "stopped_reason": "invalid_params", "failed": "switch requires value on/off or true/false", "frame": beforeFrame, "frame_id": beforeFrame, "ms": ms(start, Date())]
+            }
+            let curOn = ["1", "true", "on"].contains(el.value.lowercased())
+            beforeVal = curOn ? "on" : "off"
+            if curOn == wantOn {
+                afterVal = beforeVal
+                verified = true
+            } else {
+                Pill.say("working", wantOn ? "Turning on" : "Turning off")
+                if let liveEl = liveControlElement(kind: "switch", element: el, in: app) {
+                    liveEl.tap()
+                } else {
+                    try hold(el.center, 0.05, in: initial)
+                }
+                screen.acted()
+                still(within: 0.4, every: 0.06)
+                let post = try screen.read()
+                let updated = post.elements.first(where: { $0.id == el.id })
+                    ?? post.elements.first(where: { !$0.helper && $0.kind == "switch" && $0.name == el.name })
+                let nowOn = ["1", "true", "on"].contains((updated?.value ?? "").lowercased())
+                afterVal = nowOn ? "on" : "off"
+                verified = (nowOn == wantOn)
+            }
+
+        case "slider":
+            let targetNum: Double
+            if let num = rawValue as? NSNumber {
+                targetNum = num.doubleValue
+            } else if let s = rawValue as? String, let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                targetNum = d
+            } else {
+                return ["ok": false, "stopped_reason": "invalid_params", "failed": "slider requires numeric value 0.0..1.0", "frame": beforeFrame, "frame_id": beforeFrame, "ms": ms(start, Date())]
+            }
+            guard targetNum.isFinite && targetNum >= 0.0 && targetNum <= 1.0 else {
+                return ["ok": false, "stopped_reason": "invalid_params", "failed": "slider value must be finite in 0.0..1.0", "frame": beforeFrame, "frame_id": beforeFrame, "ms": ms(start, Date())]
+            }
+            guard let liveEl = liveControlElement(kind: "slider", element: el, in: app) else {
+                return ["ok": false, "stopped_reason": "control_not_found", "failed": "slider accessibility element unavailable", "frame": beforeFrame, "frame_id": beforeFrame, "ms": ms(start, Date())]
+            }
+            Pill.say("working", "Adjusting slider")
+            liveEl.adjust(toNormalizedSliderPosition: CGFloat(targetNum))
+            screen.acted()
+            still(within: 0.4, every: 0.06)
+            let post = try screen.read()
+            let updated = post.elements.first(where: { $0.id == el.id })
+                ?? post.elements.first(where: { !$0.helper && $0.kind == "slider" && $0.name == el.name })
+            afterVal = updated?.value ?? ""
+            if let parsed = Self.parseSliderUnit(afterVal) {
+                verified = abs(parsed - targetNum) <= 0.15
+            } else {
+                verified = afterVal != beforeVal
+            }
+
+        case "segmented":
+            guard let wantSeg = (rawValue as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !wantSeg.isEmpty else {
+                return ["ok": false, "stopped_reason": "invalid_params", "failed": "segmented control requires non-empty segment label value", "frame": beforeFrame, "frame_id": beforeFrame, "ms": ms(start, Date())]
+            }
+            guard let segEl = liveControlElement(kind: "segmented", element: el, in: app) else {
+                return ["ok": false, "stopped_reason": "control_not_found", "failed": "segmented control accessibility element unavailable", "frame": beforeFrame, "frame_id": beforeFrame, "ms": ms(start, Date())]
+            }
+            let btns = segEl.buttons.allElementsBoundByIndex.prefix(12)
+            beforeVal = btns.first(where: { $0.isSelected })?.label ?? ""
+            let normWant = Self.plain(wantSeg)
+            guard let targetBtn = btns.first(where: { Self.plain($0.label.trimmingCharacters(in: .whitespacesAndNewlines)) == normWant }) else {
+                return ["ok": false, "stopped_reason": "segment_not_found", "failed": "segment \"\(wantSeg.prefix(40))\" not found", "frame": beforeFrame, "frame_id": beforeFrame, "ms": ms(start, Date())]
+            }
+            Pill.say("working", "Picking \(String(wantSeg.prefix(24)))")
+            targetBtn.tap()
+            screen.acted()
+            still(within: 0.4, every: 0.06)
+            let nowSelected = segEl.buttons.allElementsBoundByIndex.first(where: { $0.isSelected })?.label ?? ""
+            afterVal = nowSelected
+            verified = Self.plain(nowSelected) == normWant
+
+        case "stepper":
+            let rawStep = (rawAction ?? (rawValue as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard rawStep == "increment" || rawStep == "decrement" else {
+                return ["ok": false, "stopped_reason": "invalid_params", "failed": "stepper requires action increment or decrement", "frame": beforeFrame, "frame_id": beforeFrame, "ms": ms(start, Date())]
+            }
+            let isInc = (rawStep == "increment")
+            Pill.say("working", isInc ? "Increasing" : "Decreasing")
+            if let stepEl = liveControlElement(kind: "stepper", element: el, in: app) {
+                let btns = stepEl.buttons.allElementsBoundByIndex
+                let byName = btns.first { btn in
+                    let l = btn.label.lowercased()
+                    let id = btn.identifier.lowercased()
+                    return isInc
+                        ? (l.contains("increment") || l == "+" || id.contains("increment"))
+                        : (l.contains("decrement") || l == "-" || id.contains("decrement"))
+                }
+                let byPos = isInc
+                    ? btns.max(by: { $0.frame.midX < $1.frame.midX })
+                    : btns.min(by: { $0.frame.midX < $1.frame.midX })
+                if let btn = byName ?? byPos {
+                    btn.tap()
+                } else {
+                    let tapX = isInc ? el.frame.minX + el.frame.width * 0.75 : el.frame.minX + el.frame.width * 0.25
+                    try hold(CGPoint(x: tapX, y: el.center.y), 0.05, in: initial)
+                }
+            } else {
+                let tapX = isInc ? el.frame.minX + el.frame.width * 0.75 : el.frame.minX + el.frame.width * 0.25
+                try hold(CGPoint(x: tapX, y: el.center.y), 0.05, in: initial)
+            }
+            screen.acted()
+            still(within: 0.4, every: 0.06)
+            let post = try screen.read()
+            let updated = post.elements.first(where: { $0.id == el.id })
+                ?? post.elements.first(where: { !$0.helper && $0.kind == "stepper" && $0.name == el.name })
+            afterVal = updated?.value ?? ""
+            verified = (afterVal != beforeVal) || (post.lines != initial.lines)
+
+        default:
+            return ["ok": false, "stopped_reason": "unsupported_control", "failed": "unsupported control kind", "frame": beforeFrame, "frame_id": beforeFrame, "ms": ms(start, Date())]
+        }
+
+        let after = try screen.justRead() ?? screen.read()
+        screen.keep(after)
+        screen.deliver(after)
+        return [
+            "ok": verified,
+            "verified": verified,
+            "element_id": el.id,
+            "kind": normKind,
+            "label": String(el.name.prefix(80)),
+            "before_value": String(beforeVal.prefix(80)),
+            "after_value": String(afterVal.prefix(80)),
+            "changed": afterVal != beforeVal || after.lines != initial.lines,
+            "bundle": after.bundle,
+            "frame": after.frameID,
+            "frame_id": after.frameID,
+            "before_frame": beforeFrame,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    /// Strict allowlist for `POST /press_hardware`. Lockout/destructive buttons
+    /// (`power`, `lock`, `sos`, `siri`, `reboot`, `side`, `sleep`, `action`, `camera`, unknown)
+    /// are always refused fail-closed (`unsafe_hardware_blocked`).
+    static let allowedHardwareButtons: Set<String> = [
+        "volume_up",
+        "volume_down",
+        "home",
+        "app_switcher",
+    ]
+
+    static func normalizeAllowedHardwareButton(_ raw: String) -> String? {
+        let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return allowedHardwareButtons.contains(norm) ? norm : nil
+    }
+
+    private static func orientationName(_ raw: Int, size: CGSize) -> String {
+        switch raw {
+        case 1: return "portrait"
+        case 2: return "portrait_upside_down"
+        case 3: return "landscape_right"
+        case 4: return "landscape_left"
+        default: return size.width > size.height ? "landscape_right" : "portrait"
+        }
+    }
+
+    private static func roundPt(_ value: CGFloat) -> Double {
+        guard value.isFinite else { return 0.0 }
+        return (Double(value) * 10.0).rounded() / 10.0
+    }
+
+    private func computeSafeAreaInsets(for view: View, app: XCUIApplication) -> (top: Double, bottom: Double) {
+        let isPortrait = view.size.height >= view.size.width
+        for scene in UIApplication.shared.connectedScenes {
+            if let ws = scene as? UIWindowScene,
+               let win = ws.windows.first(where: { $0.isKeyWindow }) ?? ws.windows.first {
+                let winPortrait = win.bounds.height >= win.bounds.width
+                if winPortrait == isPortrait {
+                    let ins = win.safeAreaInsets
+                    if ins.top > 0 || ins.bottom > 0 {
+                        return (Self.roundPt(max(0, ins.top)), Self.roundPt(max(0, ins.bottom)))
+                    }
+                }
+            }
+        }
+        var statusTop: CGFloat = 0
+        let sb = app.statusBars.firstMatch
+        if sb.exists && sb.frame.height > 0 && sb.frame.height < 120 {
+            statusTop = sb.frame.height
+        } else {
+            let springStatus = XCUIApplication(bundleIdentifier: Screen.springboard).statusBars.firstMatch
+            if springStatus.exists && springStatus.frame.height > 0 && springStatus.frame.height < 120 {
+                statusTop = springStatus.frame.height
+            }
+        }
+        let longEdge = max(view.size.width, view.size.height)
+        let modernFaceID = longEdge >= 812
+        let topFallback: CGFloat = statusTop > 0
+            ? statusTop
+            : (isPortrait ? (longEdge >= 852 ? 59 : (modernFaceID ? 47 : 20)) : 0)
+        let bottomFallback: CGFloat = modernFaceID ? (isPortrait ? 34 : 21) : 0
+        return (Self.roundPt(topFallback), Self.roundPt(bottomFallback))
+    }
+
+    /// Lightweight Display & Keyboard Metrics (`POST /device_metrics`):
+    /// returns `{screen_width_pt, screen_height_pt, scale, orientation, safe_top_pt,
+    /// safe_bottom_pt, keyboard_visible, keyboard_height_pt, active_bundle_id, frame_id}`
+    /// with `0 ms` `stopRequested()`.
+    func deviceMetricsAction(frame: String? = nil) throws -> [String: Any] {
+        let start = Date()
+        if stopRequested() {
+            return [
+                "ok": false,
+                "stopped_reason": "stopped",
+                "failed": "device_metrics: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+        screen.acted()
+        let view = try screen.read()
+        screen.keep(view)
+        let beforeFrame = view.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "before_frame": expected,
+                "failed": "device_metrics: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let app = XCUIApplication(bundleIdentifier: screen.aim ?? view.bundle)
+        let scale = Self.roundPt(Screen.currentDisplayScale())
+        let insets = computeSafeAreaInsets(for: view, app: app)
+        let floorKb = view.keyboard ? max(0.0, view.size.height - view.floor) : 0.0
+        let kbEl = app.keyboards.firstMatch
+        let liveKbH: CGFloat = (kbEl.exists && kbEl.frame.height > 1 && kbEl.frame.width > 1) ? kbEl.frame.height : 0.0
+        let kbVisible = view.keyboard || liveKbH > 1.0
+        let kbHeightPt = kbVisible ? Self.roundPt(floorKb > 1.0 ? floorKb : liveKbH) : 0.0
+
+        return [
+            "ok": true,
+            "screen_width_pt": Self.roundPt(view.size.width),
+            "screen_height_pt": Self.roundPt(view.size.height),
+            "scale": scale,
+            "orientation": Self.orientationName(view.orientation, size: view.size),
+            "safe_top_pt": insets.top,
+            "safe_bottom_pt": insets.bottom,
+            "keyboard_visible": kbVisible,
+            "keyboard_height_pt": kbHeightPt,
+            "active_bundle_id": view.bundle,
+            "frame": beforeFrame,
+            "frame_id": beforeFrame,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    /// Safe Hardware-Key Parity (`POST /press_hardware`):
+    /// strictly bounded allowlist (`volume_up`, `volume_down`, `home`, `app_switcher`),
+    /// fail-closed refusing lockout/destructive/unknown buttons (`unsafe_hardware_blocked`),
+    /// stale frame, `permission_alert`, and `0 ms` `stopRequested()`.
+    func pressHardwareAction(button rawButton: String, frame: String? = nil) throws -> [String: Any] {
+        let start = Date()
+        let cleaned = rawButton.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let button = Self.normalizeAllowedHardwareButton(cleaned) else {
+            return [
+                "ok": false,
+                "button": String(cleaned.prefix(40)),
+                "stopped_reason": "unsafe_hardware_blocked",
+                "failed": "press_hardware refused unsafe or disallowed button \"\(cleaned.prefix(40))\"",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if stopRequested() {
+            return [
+                "ok": false,
+                "button": button,
+                "stopped_reason": "stopped",
+                "failed": "press_hardware: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        clearMarks()
+        screen.acted()
+        let initial = try screen.read()
+        screen.keep(initial)
+        let beforeFrame = initial.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "button": button,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "before_frame": expected,
+                "failed": "press_hardware: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if let asked = Risk.permission(initial.openings) {
+            return [
+                "ok": false,
+                "button": button,
+                "stopped_reason": "permission_alert",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "failed": "permission alert open: \(asked.prefix(90))",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        var failed: String? = nil
+        var stoppedReason: String? = nil
+
+        switch button {
+        case "home":
+            screen.aim = nil
+            Pill.say("working", "Going home")
+            do {
+                _ = try system("home")
+                if stopRequested() {
+                    stoppedReason = "stopped"
+                    failed = "press_hardware home: stopped"
+                }
+            } catch let err as ActError {
+                stoppedReason = stopRequested() ? "stopped" : (err.unchanged ? "unchanged" : "step_failed")
+                failed = "press_hardware home: \(err.why)"
+            }
+        case "app_switcher":
+            Pill.say("working", "Opening app switcher")
+            do {
+                _ = try system("switcher")
+                if stopRequested() {
+                    stoppedReason = "stopped"
+                    failed = "press_hardware app_switcher: stopped"
+                }
+            } catch let err as ActError {
+                stoppedReason = stopRequested() ? "stopped" : (err.unchanged ? "unchanged" : "step_failed")
+                failed = "press_hardware app_switcher: \(err.why)"
+            }
+        case "volume_up", "volume_down":
+            #if targetEnvironment(simulator)
+            return [
+                "ok": false,
+                "button": button,
+                "stopped_reason": "simulator_unsupported",
+                "failed": "press_hardware \(button) requires a physical iOS device",
+                "active_bundle_id": initial.bundle,
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+            #else
+            Pill.say("working", button == "volume_up" ? "Volume up" : "Volume down")
+            XCUIDevice.shared.press(button == "volume_up" ? .volumeUp : .volumeDown)
+            screen.acted()
+            wait(0.15)
+            #endif
+        default:
+            return [
+                "ok": false,
+                "button": button,
+                "stopped_reason": "unsafe_hardware_blocked",
+                "failed": "press_hardware refused disallowed button",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let acted = Date()
+        let after = try (failed != nil || stopRequested() ? (screen.justRead() ?? screen.read()) : settled(since: acted, before: initial))
+        screen.keep(after)
+        screen.deliver(after)
+        let changed = after.frameID != beforeFrame || after.bundle != initial.bundle || after.lines != initial.lines
+        var reply: [String: Any] = [
+            "ok": failed == nil,
+            "button": button,
+            "active_bundle_id": after.bundle,
+            "bundle": after.bundle,
+            "frame": after.frameID,
+            "frame_id": after.frameID,
+            "before_frame": beforeFrame,
+            "changed": changed,
+            "ms": ms(start, Date()),
+        ]
+        if let failed { reply["failed"] = failed }
+        if let stoppedReason { reply["stopped_reason"] = stoppedReason }
+        return reply
+    }
+
+    /// Fail-closed sensitivity classifier for picker wheels (`POST /set_picker`).
+    /// Blocks passcode, PIN, CVV, SSN, biometric, security, payment, and credential pickers.
+    static func isSensitivePickerLabel(_ rawLabel: String) -> Bool {
+        if isSensitiveControlLabel(rawLabel) { return true }
+        let low = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !low.isEmpty else { return false }
+        let phrases = ["security code", "verification code", "pin code", "pass code", "card number"]
+        if phrases.contains(where: { low.contains($0) }) { return true }
+        let words = low.split { ch in !(ch.isASCII && (ch.isLetter || ch.isNumber)) }.map(String.init)
+        let blocked: Set<String> = ["pin", "cvv", "cvc", "ssn", "otp", "secret", "token", "credential"]
+        return words.contains(where: { blocked.contains($0) })
+    }
+
+    /// Post-action readback matcher for `set_picker`:
+    /// numeric wants require exact token match so `"5"` never falsely matches `"15"` or `"50"`
+    /// while still accepting iOS wheel decorations like `"5 minutes"` or `"5 o'clock"`.
+    static func pickerValueMatches(want rawWant: String, after rawAfter: String) -> Bool {
+        let normWant = Self.plain(rawWant)
+        let normAfter = Self.plain(rawAfter)
+        guard !normWant.isEmpty, !normAfter.isEmpty else { return false }
+        if normAfter == normWant { return true }
+        if normWant.allSatisfy(\.isNumber) {
+            let tokens = normAfter.split { !($0.isLetter || $0.isNumber) }
+            return tokens.contains { String($0) == normWant }
+        }
+        return normAfter.contains(normWant)
+    }
+
+    /// Picker-Wheel Setter (`POST /set_picker`):
+    /// adjusts a `UIPickerView` wheel via `adjust(toPickerWheelValue:)` with post-action
+    /// readback verification; fail-closed refuses empty values, sensitive/security pickers
+    /// (`sensitive_control_blocked`), stale frame, `permission_alert`, `guardReturn()`, and
+    /// `0 ms` `stopRequested()`.
+    func setPickerAction(
+        value rawValue: String,
+        wheelIndex rawWheelIndex: Int?,
+        elementID: Int?,
+        target rawTarget: String?,
+        frame: String? = nil
+    ) throws -> [String: Any] {
+        let start = Date()
+        let cleanValue = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanValue.isEmpty, cleanValue.count <= 160 else {
+            return [
+                "ok": false,
+                "stopped_reason": "invalid_params",
+                "failed": "set_picker needs a non-empty value (1..160 chars)",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if let t = rawTarget, Self.isSensitivePickerLabel(t) {
+            return [
+                "ok": false,
+                "stopped_reason": "sensitive_control_blocked",
+                "failed": "set_picker refused sensitive picker \"\(t.prefix(40))\"",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if let idx = rawWheelIndex, (idx < 0 || idx > 8) {
+            return [
+                "ok": false,
+                "stopped_reason": "invalid_params",
+                "failed": "set_picker wheel_index must be 0..8",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if stopRequested() {
+            return [
+                "ok": false,
+                "stopped_reason": "stopped",
+                "failed": "set_picker: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        clearMarks()
+        screen.acted()
+        let initial = try screen.read()
+        screen.keep(initial)
+        let beforeFrame = initial.frameID
+
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "before_frame": expected,
+                "failed": "set_picker: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+        if let asked = Risk.permission(initial.openings) {
+            return [
+                "ok": false,
+                "stopped_reason": "permission_alert",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "failed": "permission alert open: \(asked.prefix(90))",
+                "ms": ms(start, Date()),
+            ]
+        }
+        try guardReturn()
+
+        let app = XCUIApplication(bundleIdentifier: screen.aim ?? initial.bundle)
+        let wheels = Array(app.pickerWheels.allElementsBoundByIndex.prefix(12))
+        guard !wheels.isEmpty else {
+            return [
+                "ok": false,
+                "stopped_reason": "picker_not_found",
+                "failed": "set_picker: no visible picker wheel on screen",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let pickerElements = initial.elements.filter { !$0.helper && $0.kind == "picker" }
+        var resolvedIndex: Int? = nil
+        var resolvedLabel = ""
+
+        if let eid = elementID {
+            if let el = initial.elements.first(where: { $0.id == eid }) {
+                if el.secure || Self.isSensitivePickerLabel(el.name) || Self.isSensitivePickerLabel(el.identifier) {
+                    return [
+                        "ok": false,
+                        "element_id": eid,
+                        "stopped_reason": "sensitive_control_blocked",
+                        "failed": "set_picker refused sensitive picker element #\(eid)",
+                        "frame": beforeFrame,
+                        "frame_id": beforeFrame,
+                        "ms": ms(start, Date()),
+                    ]
+                }
+                if let hitIdx = wheels.firstIndex(where: { $0.frame.insetBy(dx: -8, dy: -8).contains(el.center) }) {
+                    resolvedIndex = hitIdx
+                    resolvedLabel = el.name
+                }
+            }
+        } else if let cleanTarget = rawTarget?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanTarget.isEmpty {
+            let norm = Self.plain(cleanTarget)
+            if let hitIdx = wheels.firstIndex(where: {
+                Self.plain($0.label) == norm || Self.plain($0.identifier) == norm
+                    || Self.plain($0.label).contains(norm) || Self.plain($0.identifier).contains(norm)
+            }) {
+                resolvedIndex = hitIdx
+                resolvedLabel = wheels[hitIdx].label
+            } else if let el = pickerElements.first(where: {
+                Self.plain($0.name) == norm || Self.plain($0.identifier) == norm
+                    || Self.plain($0.name).contains(norm) || Self.plain($0.identifier).contains(norm)
+            }) {
+                let bestWheel = wheels.enumerated().min { a, b in
+                    let da = hypot(a.element.frame.midX - el.center.x, a.element.frame.midY - el.center.y)
+                    let db = hypot(b.element.frame.midX - el.center.x, b.element.frame.midY - el.center.y)
+                    return da < db
+                }
+                if let best = bestWheel,
+                   el.frame.contains(CGPoint(x: best.element.frame.midX, y: best.element.frame.midY))
+                    || abs(best.element.frame.midY - el.center.y) <= 32 {
+                    resolvedIndex = best.offset
+                    resolvedLabel = el.name
+                }
+            }
+        } else {
+            let idx = rawWheelIndex ?? 0
+            if idx < wheels.count {
+                resolvedIndex = idx
+                resolvedLabel = wheels[idx].label
+            }
+        }
+
+        guard let wheelIdx = resolvedIndex, wheelIdx >= 0, wheelIdx < wheels.count else {
+            return [
+                "ok": false,
+                "stopped_reason": "picker_not_found",
+                "failed": "set_picker: requested picker wheel not found (visible wheels=\(wheels.count))",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let wheel = wheels[wheelIdx]
+        let wheelFrame = wheel.frame
+        let wheelCenter = CGPoint(x: wheelFrame.midX, y: wheelFrame.midY)
+        let namedPickers = pickerElements.filter { !$0.name.isEmpty }
+        let matchedContainer: Element? = namedPickers
+            .filter { el in
+                el.frame.contains(wheelCenter)
+                    || (abs(el.center.y - wheelCenter.y) <= 28 && abs(el.center.x - wheelCenter.x) <= 48)
+            }
+            .min { a, b in
+                let da = hypot(a.center.x - wheelCenter.x, a.center.y - wheelCenter.y)
+                let db = hypot(b.center.x - wheelCenter.x, b.center.y - wheelCenter.y)
+                return da < db
+            }
+        let sensitiveContainer = matchedContainer.map {
+            $0.secure || Self.isSensitivePickerLabel($0.name) || Self.isSensitivePickerLabel($0.identifier)
+        } ?? false
+        let sensitiveWheel = Self.isSensitivePickerLabel(wheel.label)
+            || Self.isSensitivePickerLabel(wheel.identifier)
+            || Self.isSensitivePickerLabel(resolvedLabel)
+            || sensitiveContainer
+        if sensitiveWheel {
+            return [
+                "ok": false,
+                "wheel_index": wheelIdx,
+                "stopped_reason": "sensitive_control_blocked",
+                "failed": "set_picker refused sensitive or security picker wheel",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        if resolvedLabel.isEmpty {
+            resolvedLabel = !wheel.label.isEmpty ? wheel.label : (matchedContainer?.name ?? "Picker \(wheelIdx)")
+        }
+        let safeLabel = String(Self.redactClipboardSecrets(resolvedLabel).text.prefix(80))
+        let beforeVal = String(((wheel.value as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+
+        Pill.say("working", "Picking \(String(cleanValue.prefix(24)))")
+        wheel.adjust(toPickerWheelValue: cleanValue)
+        screen.acted()
+        still(within: 0.45, every: 0.06)
+
+        let afterVal = String(((wheel.value as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+        let verified = Self.pickerValueMatches(want: cleanValue, after: afterVal)
+
+        let after = try screen.read()
+        screen.keep(after)
+        screen.deliver(after)
+        return [
+            "ok": verified,
+            "verified": verified,
+            "wheel_index": wheelIdx,
+            "label": safeLabel,
+            "before_value": beforeVal,
+            "after_value": afterVal,
+            "changed": afterVal != beforeVal || after.lines != initial.lines,
+            "bundle": after.bundle,
+            "frame": after.frameID,
+            "frame_id": after.frameID,
+            "before_frame": beforeFrame,
+            "ms": ms(start, Date()),
+        ]
+    }
+
+    /// Structured Link, Tab & Navigation Extractor (`POST /list_links`):
+    /// bounded (`max_items` `1..=100`, default `50`) list of visible interactive links,
+    /// tabs, and navigation bar targets `{element_id, label, role, enabled, selected, rect}`
+    /// with fail-closed `[masked]` on secure fields + stale-frame + `0 ms` `stopRequested()`.
+    func listLinksAction(maxItems rawMax: Int?, frame: String? = nil) throws -> [String: Any] {
+        let start = Date()
+        let limit = min(max(rawMax ?? 50, 1), 100)
+        if stopRequested() {
+            return [
+                "ok": false,
+                "items": [[String: Any]](),
+                "count": 0,
+                "stopped_reason": "stopped",
+                "failed": "list_links: stopped",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        screen.acted()
+        let view = try screen.read()
+        screen.keep(view)
+        let beforeFrame = view.frameID
+        if let expected = frame?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expected.isEmpty,
+           beforeFrame != expected {
+            return [
+                "ok": false,
+                "items": [[String: Any]](),
+                "count": 0,
+                "stopped_reason": "stale",
+                "frame": beforeFrame,
+                "frame_id": beforeFrame,
+                "before_frame": expected,
+                "failed": "list_links: stale frame (expected \(expected), now \(beforeFrame))",
+                "ms": ms(start, Date()),
+            ]
+        }
+
+        let app = XCUIApplication(bundleIdentifier: screen.aim ?? view.bundle)
+        let secureFrames = view.elements.filter { $0.secure }.map(\.frame)
+        var maskedCount = secureFrames.count
+        var items: [[String: Any]] = []
+        var seenKeys: Set<String> = []
+        var truncated = false
+
+        func matchElementID(rect: CGRect, label: String) -> Int {
+            let mid = CGPoint(x: rect.midX, y: rect.midY)
+            if let hit = view.elements.first(where: { !$0.helper && $0.frame.insetBy(dx: -6, dy: -6).contains(mid) }) {
+                return hit.id
+            }
+            let norm = Self.plain(label)
+            if !norm.isEmpty, let hit = view.elements.first(where: { !$0.helper && (Self.plain($0.name) == norm || Self.plain($0.identifier) == norm) }) {
+                return hit.id
+            }
+            return 0
+        }
+
+        func appendItem(elementID: Int, rawLabel: String, role: String, enabled: Bool, selected: Bool, rect: CGRect, isSecure: Bool) {
+            guard rect.width > 1 && rect.height > 1 else { return }
+            guard rect.minY < view.size.height && rect.maxY > 0 && rect.minX < view.size.width && rect.maxX > 0 else { return }
+            let overlapsSecure = isSecure || secureFrames.contains { $0.intersects(rect) }
+            let cleanLabel: String
+            if overlapsSecure {
+                if !isSecure { maskedCount += 1 }
+                cleanLabel = "[masked]"
+            } else {
+                let scrubbed = Self.redactClipboardSecrets(rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)).text
+                cleanLabel = String(scrubbed.prefix(120))
+            }
+            guard !cleanLabel.isEmpty else { return }
+            let rx = Int(rect.origin.x.rounded())
+            let ry = Int(rect.origin.y.rounded())
+            let rw = Int(rect.size.width.rounded())
+            let rh = Int(rect.size.height.rounded())
+            let dedupKey = "\(role)|\(Self.plain(cleanLabel))|\(rx / 8)|\(ry / 8)"
+            guard seenKeys.insert(dedupKey).inserted else { return }
+            if items.count >= limit {
+                truncated = true
+                return
+            }
+            items.append([
+                "element_id": elementID,
+                "label": cleanLabel,
+                "role": role,
+                "enabled": enabled,
+                "selected": selected,
+                "rect": [rx, ry, rw, rh],
+            ])
+        }
+
+        // 1. Live tabs in UITabBar / tabGroup / Liquid Glass floating bottom tab bar.
+        var foundTabCount = 0
+        for tab in app.tabBars.buttons.allElementsBoundByIndex.prefix(24) {
+            let lbl = tab.label.isEmpty ? tab.title : tab.label
+            let r = tab.frame
+            let beforeCount = items.count
+            appendItem(
+                elementID: matchElementID(rect: r, label: lbl),
+                rawLabel: lbl,
+                role: "tab",
+                enabled: tab.isEnabled,
+                selected: tab.isSelected,
+                rect: r,
+                isSecure: false
+            )
+            if items.count > beforeCount { foundTabCount += 1 }
+        }
+        for tab in app.tabGroups.buttons.allElementsBoundByIndex.prefix(24) {
+            let lbl = tab.label.isEmpty ? tab.title : tab.label
+            let r = tab.frame
+            let beforeCount = items.count
+            appendItem(
+                elementID: matchElementID(rect: r, label: lbl),
+                rawLabel: lbl,
+                role: "tab",
+                enabled: tab.isEnabled,
+                selected: tab.isSelected,
+                rect: r,
+                isSecure: false
+            )
+            if items.count > beforeCount { foundTabCount += 1 }
+        }
+        for tab in app.tabs.allElementsBoundByIndex.prefix(24) {
+            let lbl = tab.label.isEmpty ? tab.title : tab.label
+            let r = tab.frame
+            let beforeCount = items.count
+            appendItem(
+                elementID: matchElementID(rect: r, label: lbl),
+                rawLabel: lbl,
+                role: "tab",
+                enabled: tab.isEnabled,
+                selected: tab.isSelected,
+                rect: r,
+                isSecure: false
+            )
+            if items.count > beforeCount { foundTabCount += 1 }
+        }
+        if foundTabCount == 0 {
+            // iOS 26/27 Liquid Glass UITabBar can render either as a horizontal bottom pill bar
+            // or (on iPhone Duo / foldable displays) as a vertical edge rail of sibling buttons
+            // where the active tab carries `[selected]`.
+            let tabCandidates = view.elements.filter { el in
+                !el.helper
+                    && (el.kind == "button" || el.kind == "tab")
+                    && !el.name.isEmpty
+                    && el.frame.width > 16
+                    && el.frame.height > 16
+            }
+            if let anchor = tabCandidates.first(where: {
+                $0.line.contains("[selected]")
+                    && ($0.center.y >= view.size.height * 0.65 || $0.center.x >= view.size.width * 0.75 || $0.center.x <= view.size.width * 0.25)
+            }) {
+                let horiz = tabCandidates.filter {
+                    abs($0.center.y - anchor.center.y) <= 24 && $0.center.y >= view.size.height * 0.65
+                }.sorted { $0.frame.minX < $1.frame.minX }
+                let vert = tabCandidates.filter {
+                    abs($0.center.x - anchor.center.x) <= 24
+                        && abs($0.frame.width - anchor.frame.width) <= 24
+                        && ($0.center.x >= view.size.width * 0.75 || $0.center.x <= view.size.width * 0.25)
+                }.sorted { $0.frame.minY < $1.frame.minY }
+                let group = horiz.count >= vert.count ? horiz : vert
+                if group.count >= 2 {
+                    for el in group {
+                        appendItem(
+                            elementID: el.id,
+                            rawLabel: el.name,
+                            role: "tab",
+                            enabled: !el.line.contains("[disabled]"),
+                            selected: el.line.contains("[selected]"),
+                            rect: el.frame,
+                            isSecure: el.secure
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. Live interactive links.
+        for link in app.links.allElementsBoundByIndex.prefix(60) {
+            let lbl = link.label.isEmpty ? link.title : link.label
+            let r = link.frame
+            appendItem(
+                elementID: matchElementID(rect: r, label: lbl),
+                rawLabel: lbl,
+                role: "link",
+                enabled: link.isEnabled,
+                selected: link.isSelected,
+                rect: r,
+                isSecure: false
+            )
+        }
+
+        // 3. Navigation bar interactive targets.
+        for navBtn in app.navigationBars.buttons.allElementsBoundByIndex.prefix(24) {
+            let lbl = navBtn.label.isEmpty ? navBtn.title : navBtn.label
+            let r = navBtn.frame
+            appendItem(
+                elementID: matchElementID(rect: r, label: lbl),
+                rawLabel: lbl,
+                role: "nav",
+                enabled: navBtn.isEnabled,
+                selected: navBtn.isSelected,
+                rect: r,
+                isSecure: false
+            )
+        }
+
+        // 4. Fallback sweep of `view.elements` for any SwiftUI/web link or tab not surfaced above.
+        for el in view.elements where !el.helper && (el.kind == "link" || el.kind == "tab") {
+            appendItem(
+                elementID: el.id,
+                rawLabel: el.name,
+                role: el.kind,
+                enabled: !el.line.contains("[disabled]"),
+                selected: el.line.contains("[selected]"),
+                rect: el.frame,
+                isSecure: el.secure
+            )
+        }
+
+        return [
+            "ok": true,
+            "items": items,
+            "count": items.count,
+            "masked_secure_fields": maskedCount,
+            "truncated": truncated,
+            "bundle": view.bundle,
+            "frame": beforeFrame,
+            "frame_id": beforeFrame,
+            "ms": ms(start, Date()),
+        ]
     }
 }

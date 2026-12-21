@@ -1094,10 +1094,312 @@ import Foundation
         let decodedC13 = try JSONDecoder().decode(RemoteStatus.self, from: c13Bytes)
         check(decodedC13.duplexVoiceRail == railCommit, "Cycle 13 RemoteStatus roundtrips duplexVoiceRail cleanly")
 
+        // Cycle 14: UF-32 Visual Progress & Speedometer Growth Card
+        let growth = GrowthCardParser.parse([
+            "headline": "Speed on /Users/demo/box with sk-live-secret123",
+            "speedup_x": 2.4,
+            "token_savings_pct": 78,
+            "zero_token_replays": 14,
+            "local_tok_per_sec": 49.2,
+            "tok_per_sec_trend": [31.0, 38.5, 44.0, 49.2],
+            "model_label": "Holo-Pilot-4B v3.1",
+        ])
+        check(growth != nil && growth?.speedupX == 2.4 && growth?.tokenSavingsPct == 78 && growth?.zeroTokenReplays == 14 && growth?.palette == "pilotSky" && growth?.compactBadge == "2.4x faster | 78% saved", "Cycle 14 UF-32 parses growth card KPIs and Pip pilotSky badge")
+        check(!(growth?.headline.contains("/Users/demo") ?? true) && !(growth?.headline.contains("sk-live-secret123") ?? true), "Cycle 14 UF-32 scrubs personal paths and secrets")
+        let spark = growth?.sparklineNormalized ?? []
+        check(spark.count == 4 && spark.last == 1.0 && spark.allSatisfy { $0 >= 0.15 && $0 <= 1.0 }, "Cycle 14 UF-32 normalizes sparkline bars cleanly into 0.15..1.0")
+        let growthClamp = GrowthCardParser.parse([
+            "speedup_x": Double.nan,
+            "token_savings_pct": 140,
+            "local_tok_per_sec": Double.infinity,
+            "tok_per_sec_trend": [-5.0, Double.nan, 20.0],
+        ])
+        check(growthClamp?.speedupX == 1.0 && growthClamp?.tokenSavingsPct == 100 && growthClamp?.localTokPerSec == 0.0 && growthClamp?.tokPerSecTrend == [0.0, 0.0, 20.0], "Cycle 14 UF-32 clamps NaN, Infinity, and out-of-range metrics fail-closed")
+        check(GrowthCardParser.parse(["active": false, "speedup_x": 2.0]) == nil, "Cycle 14 UF-32 inactive growth card clears cleanly")
+
+        var statusC14 = statusC13
+        statusC14.growthCard = growth
+        let c14Bytes = try encoder.encode(statusC14)
+        let decodedC14 = try JSONDecoder().decode(RemoteStatus.self, from: c14Bytes)
+        check(decodedC14.growthCard == growth, "Cycle 14 RemoteStatus roundtrips growthCard cleanly")
+
+        // Cycle 15: UF-33 Privacy Shield & 1-Tap Zero-Retention Wipe Drawer
+        let privInit = PrivacyShieldDrawerArbiter.parse([
+            "zero_retention": true,
+            "sensitive_active": false,
+            "kv_epoch": 3,
+            "entries_wiped": 12,
+            "redactions_total": 4,
+            "last_wipe_summary": "Wiped /Users/demo/secret.txt and sk-live-secret123",
+        ])
+        check(privInit != nil && privInit?.zeroRetention == true && privInit?.kvEpoch == 3 && privInit?.entriesWiped == 12 && privInit?.palette == "pilotViolet" && privInit?.compactBadge == "Zero-Ret | KV e3", "Cycle 15 UF-33 parses Desktop privacy_shield wire fields into pilotViolet")
+        check(!(privInit?.lastWipeSummary.contains("/Users/demo") ?? true) && !(privInit?.lastWipeSummary.contains("sk-live-secret123") ?? true), "Cycle 15 UF-33 scrubs personal paths and secrets from wipe summary")
+
+        let privSensitive = PrivacyShieldDrawerArbiter.parse(["zero_retention": false, "sensitive_active": true, "kv_epoch": 3])
+        check(privSensitive?.palette == "pilotRose" && privSensitive?.compactBadge == "Private Blank", "Cycle 15 UF-33 maps active sensitive blanking to pilotRose")
+
+        let privAfterWipe = PrivacyShieldDrawerArbiter.applyWipe(to: privInit, wipedDelta: 5)
+        check(privAfterWipe.kvEpoch == 4 && privAfterWipe.entriesWiped == 17 && privAfterWipe.sensitiveActive == false, "Cycle 15 UF-33 applyWipe bumps kv_epoch and tracks entries_wiped")
+        let privToggled = PrivacyShieldDrawerArbiter.applyZeroRetention(false, to: privAfterWipe)
+        check(privToggled.zeroRetention == false && privToggled.kvEpoch == 4, "Cycle 15 UF-33 applyZeroRetention flips flag without losing kv_epoch")
+
+        var privGuard = PhoneRemoteCommandGuard(sessionEpoch: 5)
+        let privSeq = RemoteQuickSequencer(deviceID: "iphone-duo", sessionEpoch: 5)
+        let pktWipe = privSeq.build(.privacyWipe, nowMs: 1_700_000_000_000)
+        let pktZr = privSeq.build(.toggleZeroRetention(enabled: true), nowMs: 1_700_000_000_100)
+        check(pktWipe?.command == "privacy_wipe" && pktZr?.command == "toggle_zero_retention" && pktZr?.steerText == "on", "Cycle 15 UF-33 sequencer builds privacy_wipe and toggle_zero_retention")
+        if let p = pktWipe {
+            if case .execute(let cmd, _, _, _) = privGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, nowMs: 1_700_000_000_050) {
+                check(cmd == "privacy_wipe", "Cycle 15 UF-33 guard accepts privacy_wipe")
+            } else { check(false, "Cycle 15 UF-33 guard should accept privacy_wipe") }
+        }
+        if let p = pktZr {
+            if case .execute(let cmd, let steer, _, _) = privGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, steerText: p.steerText, nowMs: 1_700_000_000_150) {
+                check(cmd == "toggle_zero_retention" && steer == "on", "Cycle 15 UF-33 guard accepts toggle_zero_retention")
+            } else { check(false, "Cycle 15 UF-33 guard should accept toggle_zero_retention") }
+        }
+
+        var statusC15 = statusC14
+        statusC15.privacyDrawer = privAfterWipe
+        let c15Bytes = try encoder.encode(statusC15)
+        let decodedC15 = try JSONDecoder().decode(RemoteStatus.self, from: c15Bytes)
+        check(decodedC15.privacyDrawer == privAfterWipe, "Cycle 15 RemoteStatus roundtrips privacyDrawer cleanly")
+
+        // Cycle 16: UF-34 Universal Model & Effort Switcher Pill
+        let swParsed = ModelEffortSwitcherBroker.parse([
+            "active_route_id": "local_holo4",
+            "effort_tier": "balanced",
+            "tokens_per_sec": 48.6,
+            "options": [
+                ["id": "cloud_fast_route", "label": "Cloud Fast sk-live-secret123 /Users/demo/key", "is_local": false, "tokens_per_sec": 74.0],
+                ["id": "cloud_deep_route", "label": "Cloud Deep", "is_local": false, "tokens_per_sec": 35.0],
+            ],
+        ])
+        check(swParsed != nil && swParsed?.activeRouteID == "local_holo4" && swParsed?.isLocalActive == true && swParsed?.effortTier == "balanced" && swParsed?.palette == "pilotSky", "Cycle 16 UF-34 parses dynamic catalog with Local Holo4 active in pilotSky")
+        check((swParsed?.options.count ?? 0) == 4 && swParsed?.options[0].id == "auto_smart" && swParsed?.options[1].id == "local_holo4", "Cycle 16 UF-34 preserves Auto Smart + Local Holo4 ahead of dynamic Hub routes")
+        let scrubbedCloud = swParsed?.options.first(where: { $0.id == "cloud_fast_route" })?.label ?? ""
+        check(!scrubbedCloud.contains("sk-live-secret123") && !scrubbedCloud.contains("/Users/demo"), "Cycle 16 UF-34 scrubs API keys and personal paths from dynamic model labels")
+
+        let swCloud = ModelEffortSwitcherBroker.applyRoute("cloud_deep_route", to: swParsed)
+        check(swCloud.activeRouteID == "cloud_deep_route" && swCloud.isLocalActive == false && swCloud.scopeTag == "Cloud" && swCloud.palette == "pilotViolet", "Cycle 16 UF-34 switching to cloud route sets Cloud tag and pilotViolet")
+        let swDeep = ModelEffortSwitcherBroker.applyEffort("deep", to: swParsed)
+        check(swDeep.effortTier == "deep" && swDeep.effortDisplay == "Deep" && swDeep.palette == "pilotViolet", "Cycle 16 UF-34 switching effort to deep updates badge and pilotViolet")
+        let swNan = ModelEffortSwitcherBroker.parse(["active_route_id": "auto_smart", "effort_tier": "invalid_tier", "tokens_per_sec": Double.nan])
+        check(swNan?.effortTier == "balanced" && swNan?.tokensPerSec == 0.0, "Cycle 16 UF-34 clamps NaN tok/s and defaults invalid effort tier fail-closed")
+
+        var swGuard = PhoneRemoteCommandGuard(sessionEpoch: 6)
+        let swSeq = RemoteQuickSequencer(deviceID: "iphone-duo", sessionEpoch: 6)
+        let pktRoute = swSeq.build(.selectModelRoute("cloud_fast_route"), nowMs: 1_700_000_000_000)
+        let pktEffort = swSeq.build(.setEffortTier("deep"), nowMs: 1_700_000_000_100)
+        check(pktRoute?.command == "select_model_route" && pktRoute?.steerText == "cloud_fast_route", "Cycle 16 UF-34 sequencer builds select_model_route")
+        check(pktEffort?.command == "set_effort_tier" && pktEffort?.steerText == "deep", "Cycle 16 UF-34 sequencer builds set_effort_tier")
+        check(swSeq.build(.setEffortTier("ultra_max")) == nil, "Cycle 16 UF-34 sequencer rejects invalid effort tier fail-closed")
+        check(swSeq.build(.selectModelRoute("sk-secret-key-leak")) == nil, "Cycle 16 UF-34 sequencer rejects secret-looking model route ID")
+        if let p = pktRoute {
+            if case .execute(let cmd, let steer, _, _) = swGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, steerText: p.steerText, nowMs: 1_700_000_000_050) {
+                check(cmd == "select_model_route" && steer == "cloud_fast_route", "Cycle 16 UF-34 guard accepts select_model_route")
+            } else { check(false, "Cycle 16 UF-34 guard should accept select_model_route") }
+        }
+        if let p = pktEffort {
+            if case .execute(let cmd, let steer, _, _) = swGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, steerText: p.steerText, nowMs: 1_700_000_000_150) {
+                check(cmd == "set_effort_tier" && steer == "deep", "Cycle 16 UF-34 guard accepts set_effort_tier")
+            } else { check(false, "Cycle 16 UF-34 guard should accept set_effort_tier") }
+        }
+
+        var statusC16 = statusC15
+        statusC16.modelSwitcher = swParsed
+        let c16Bytes = try encoder.encode(statusC16)
+        let decodedC16 = try JSONDecoder().decode(RemoteStatus.self, from: c16Bytes)
+        check(decodedC16.modelSwitcher == swParsed, "Cycle 16 RemoteStatus roundtrips modelSwitcher cleanly")
+
+        // Cycle 17: UF-35 Live Stream Health & Quality Control Strip
+        let shInit = StreamHealthStripArbiter.parse([
+            "quality_tier": "auto",
+            "stream_paused": false,
+            "delta_saved_pct": 78,
+            "rtt_ms": 22,
+            "kv_epoch": 5,
+            "session_health": "smooth",
+            "health_line": "Smooth stream on /Users/demo/box with sk-live-secret123",
+        ])
+        check(shInit != nil && shInit?.qualityTier == "auto" && shInit?.deltaSavedPct == 78 && shInit?.rttMs == 22 && shInit?.kvEpoch == 5 && shInit?.palette == "pilotSky" && shInit?.compactBadge == "Auto | 78% saved | 22 ms", "Cycle 17 UF-35 parses live stream health KPIs into pilotSky")
+        check(!(shInit?.healthLine.contains("/Users/demo") ?? true) && !(shInit?.healthLine.contains("sk-live-secret123") ?? true), "Cycle 17 UF-35 scrubs paths and secrets from stream health line")
+
+        let shSlow = StreamHealthStripArbiter.parse(["quality_tier": "crisp", "rtt_ms": 850, "delta_saved_pct": Double.nan])
+        check(shSlow?.palette == "pilotRose" && shSlow?.deltaSavedPct == 0 && shSlow?.rttMs == 850, "Cycle 17 UF-35 maps high RTT to pilotRose and clamps NaN fail-closed")
+        let shSaver = StreamHealthStripArbiter.applyQuality("saver", to: shInit)
+        check(shSaver.qualityTier == "saver" && shSaver.palette == "pilotViolet", "Cycle 17 UF-35 Saver quality uses pilotViolet")
+        let shPaused = StreamHealthStripArbiter.applyPaused(true, to: shInit)
+        check(shPaused.streamPaused == true && shPaused.palette == "pilotViolet" && shPaused.compactBadge == "Screen Paused | KV e5", "Cycle 17 UF-35 Pause Screen updates badge and pilotViolet")
+
+        var shGuard = PhoneRemoteCommandGuard(sessionEpoch: 7)
+        let shSeq = RemoteQuickSequencer(deviceID: "iphone-duo", sessionEpoch: 7)
+        let pktQual = shSeq.build(.setStreamQuality("crisp"), nowMs: 1_700_000_000_000)
+        let pktPause = shSeq.build(.pauseScreenStream(paused: true), nowMs: 1_700_000_000_100)
+        check(pktQual?.command == "set_stream_quality" && pktQual?.steerText == "crisp", "Cycle 17 UF-35 sequencer builds set_stream_quality")
+        check(pktPause?.command == "pause_screen_stream" && pktPause?.steerText == "pause", "Cycle 17 UF-35 sequencer builds pause_screen_stream")
+        check(shSeq.build(.setStreamQuality("8k_raw")) == nil, "Cycle 17 UF-35 sequencer rejects invalid stream quality tier fail-closed")
+        if let p = pktQual {
+            if case .execute(let cmd, let steer, _, _) = shGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, steerText: p.steerText, nowMs: 1_700_000_000_050) {
+                check(cmd == "set_stream_quality" && steer == "crisp", "Cycle 17 UF-35 guard accepts set_stream_quality")
+            } else { check(false, "Cycle 17 UF-35 guard should accept set_stream_quality") }
+        }
+        if let p = pktPause {
+            if case .execute(let cmd, let steer, _, _) = shGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, steerText: p.steerText, nowMs: 1_700_000_000_150) {
+                check(cmd == "pause_screen_stream" && steer == "pause", "Cycle 17 UF-35 guard accepts pause_screen_stream")
+            } else { check(false, "Cycle 17 UF-35 guard should accept pause_screen_stream") }
+        }
+
+        var statusC17 = statusC16
+        statusC17.streamHealth = shInit
+        let c17Bytes = try encoder.encode(statusC17)
+        let decodedC17 = try JSONDecoder().decode(RemoteStatus.self, from: c17Bytes)
+        check(decodedC17.streamHealth == shInit, "Cycle 17 RemoteStatus roundtrips streamHealth cleanly")
+
+        // Cycle 18: UF-36 Plain-English Live Action Timeline & Safe Step-Recovery Drawer
+        let tlStepsRaw: [[String: Any]] = (1...8).map { i in
+            [
+                "step_id": "s\(i)",
+                "title": i == 7 ? "Open /Users/demo/notes.txt with sk-live-secret123"
+                    : (i == 8 ? "Send invoice on box.tailnet.ts.net" : "Step \(i) work"),
+                "status": i <= 6 ? "done" : (i == 7 ? "blocked" : "blocked"),
+                "cause_line": i == 7 ? "Button was hidden behind bar" : (i == 8 ? "Needs confirm" : ""),
+            ]
+        }
+        let tlParsed = ActionTimelineArbiter.parse(["goal_id": "g-timeline", "steps": tlStepsRaw])
+        check(tlParsed != nil && tlParsed?.steps.count == 6 && tlParsed?.steps.first?.stepID == "s3", "Cycle 18 UF-36 caps timeline strictly to latest 6 steps")
+        let s7 = tlParsed?.steps.first(where: { $0.stepID == "s7" })
+        let s8 = tlParsed?.steps.first(where: { $0.stepID == "s8" })
+        check(s7 != nil && !(s7?.title.contains("/Users/demo") ?? true) && !(s7?.title.contains("sk-live-secret123") ?? true) && s7?.canSafeRetry == true && s7?.palette == "pilotRose", "Cycle 18 UF-36 scrubs paths/secrets and allows safe retry on non-committing blocked step")
+        check(s8 != nil && !(s8?.title.contains(".ts.net") ?? true) && s8?.isCommitting == true && s8?.canSafeRetry == false && s8?.canSkip == true, "Cycle 18 UF-36 marks committing Send step non-retryable while allowing Skip")
+        check(ActionTimelineArbiter.canRetry(stepID: "s8", in: tlParsed) == (false, "commit_retry_blocked"), "Cycle 18 UF-36 refuses blind auto-retry on committing step (commit_retry_blocked)")
+        check(ActionTimelineArbiter.canRetry(stepID: "s7", in: tlParsed) == (true, "step_retry_queued"), "Cycle 18 UF-36 allows safe retry on non-committing blocked step")
+        let tlRetried = ActionTimelineArbiter.applyRetry(stepID: "s7", to: tlParsed!)
+        check(tlRetried.steps.first(where: { $0.stepID == "s7" })?.status == "active" && tlRetried.steps.first(where: { $0.stepID == "s7" })?.palette == "pilotViolet", "Cycle 18 UF-36 applyRetry transitions safe step to active in pilotViolet")
+        let tlSkipped = ActionTimelineArbiter.applySkip(stepID: "s8", to: tlRetried)
+        check(tlSkipped.steps.first(where: { $0.stepID == "s8" })?.status == "skipped" && tlSkipped.blockedStepID == nil, "Cycle 18 UF-36 applySkip clears blocked step cleanly")
+
+        var tlGuard = PhoneRemoteCommandGuard(sessionEpoch: 8)
+        let tlSeq = RemoteQuickSequencer(deviceID: "iphone-duo", sessionEpoch: 8)
+        let pktRetry = tlSeq.build(.retryLastStep(stepID: "s7"), nowMs: 1_700_000_000_000)
+        let pktSkip = tlSeq.build(.skipBlockedStep(stepID: "s8"), nowMs: 1_700_000_000_100)
+        check(pktRetry?.command == "retry_last_step" && pktRetry?.steerText == "s7", "Cycle 18 UF-36 sequencer builds retry_last_step")
+        check(pktSkip?.command == "skip_blocked_step" && pktSkip?.steerText == "s8", "Cycle 18 UF-36 sequencer builds skip_blocked_step")
+        if let p = pktRetry {
+            if case .execute(let cmd, let steer, _, _) = tlGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, steerText: p.steerText, nowMs: 1_700_000_000_050) {
+                check(cmd == "retry_last_step" && steer == "s7", "Cycle 18 UF-36 guard accepts retry_last_step")
+            } else { check(false, "Cycle 18 UF-36 guard should accept retry_last_step") }
+        }
+        if let p = pktSkip {
+            if case .execute(let cmd, let steer, _, _) = tlGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, steerText: p.steerText, nowMs: 1_700_000_000_150) {
+                check(cmd == "skip_blocked_step" && steer == "s8", "Cycle 18 UF-36 guard accepts skip_blocked_step")
+            } else { check(false, "Cycle 18 UF-36 guard should accept skip_blocked_step") }
+        }
+
+        var statusC18 = statusC17
+        statusC18.actionTimeline = tlParsed
+        let c18Bytes = try encoder.encode(statusC18)
+        let decodedC18 = try JSONDecoder().decode(RemoteStatus.self, from: c18Bytes)
+        check(decodedC18.actionTimeline == tlParsed, "Cycle 18 RemoteStatus roundtrips actionTimeline cleanly")
+
+        // Cycle 19: UF-37 Plain-English Commit-Gate Preview Card
+        let cgBaseNow: UInt64 = 1_700_000_010_000
+        let cgParsed = CommitGatePreviewArbiter.parse([
+            "gate_id": "cg-send-42",
+            "kind": "send",
+            "who_where": "Mail on host.tailnet.ts.net /Users/demo/box",
+            "what_summary": "Send final draft with sk-live-secret123 to Sam",
+            "required_hold_ms": 1200,
+            "ttl_seconds": 15,
+        ], nowMs: cgBaseNow)
+        check(cgParsed != nil && cgParsed?.gateID == "cg-send-42" && cgParsed?.kind == "send" && cgParsed?.cannotUndo == true && cgParsed?.status == "pending" && cgParsed?.palette == "pilotRose", "Cycle 19 UF-37 parses pending commit gate in pilotRose with Can't undo")
+        check(!(cgParsed?.whoWhere.contains(".ts.net") ?? true) && !(cgParsed?.whoWhere.contains("/Users/demo") ?? true), "Cycle 19 UF-37 scrubs tailnet hosts and paths from WHO/WHERE")
+        check(!(cgParsed?.whatSummary.contains("sk-live-secret123") ?? true), "Cycle 19 UF-37 scrubs secrets from WHAT summary")
+        check(CommitGatePreviewArbiter.canApprove(gateID: "cg-send-42", holdMs: 250, in: cgParsed, nowMs: cgBaseNow + 1000) == (false, "commit_hold_too_short"), "Cycle 19 UF-37 refuses accidental short single-tap approve fail-closed")
+        check(CommitGatePreviewArbiter.canApprove(gateID: "cg-other", holdMs: 1400, in: cgParsed, nowMs: cgBaseNow + 1000) == (false, "commit_gate_id_mismatch"), "Cycle 19 UF-37 refuses mismatched gate_id fail-closed")
+        check(CommitGatePreviewArbiter.canApprove(gateID: "cg-send-42", holdMs: 1300, in: cgParsed, nowMs: cgBaseNow + 20_000) == (false, "commit_gate_expired_denied"), "Cycle 19 UF-37 refuses expired commit gate fail-closed")
+        let cgExpired = CommitGatePreviewArbiter.resolveExpiry(cgParsed!, nowMs: cgBaseNow + 20_000)
+        check(cgExpired.status == "denied" && cgExpired.palette == "pilotViolet", "Cycle 19 UF-37 auto-expires timed-out commit gate fail-closed to denied")
+        check(CommitGatePreviewArbiter.canApprove(gateID: "cg-send-42", holdMs: 1250, in: cgParsed, nowMs: cgBaseNow + 2_000) == (true, "commit_gate_approved"), "Cycle 19 UF-37 accepts valid held confirm before expiry")
+        check(CommitGatePreviewArbiter.canDeny(gateID: "cg-send-42", in: cgParsed) == (true, "commit_gate_denied"), "Cycle 19 UF-37 allows 1-tap Cancel on pending commit gate")
+
+        var cgGuard = PhoneRemoteCommandGuard(sessionEpoch: 9)
+        let cgSeq = RemoteQuickSequencer(deviceID: "iphone-duo", sessionEpoch: 9)
+        check(cgSeq.build(.approveCommitGate(gateID: "cg-send-42", holdMs: 120), nowMs: cgBaseNow) == nil, "Cycle 19 UF-37 sequencer blocks short single-tap holdMs fail-closed")
+        let pktApprove = cgSeq.build(.approveCommitGate(gateID: "cg-send-42", holdMs: 1250), nowMs: cgBaseNow + 500)
+        let pktDeny = cgSeq.build(.denyCommitGate(gateID: "cg-send-42"), nowMs: cgBaseNow + 700)
+        check(pktApprove?.command == "approve_commit_gate" && pktApprove?.steerText == "cg-send-42@1250", "Cycle 19 UF-37 sequencer builds approve_commit_gate with hold_ms")
+        check(pktDeny?.command == "deny_commit_gate" && pktDeny?.steerText == "cg-send-42", "Cycle 19 UF-37 sequencer builds deny_commit_gate")
+        if case .reject(let reason, _) = cgGuard.process(deviceID: "iphone-duo", sessionEpoch: 9, cmdSeq: 1, sentMs: cgBaseNow + 500, command: "approve_commit_gate", steerText: "cg-send-42@150", nowMs: cgBaseNow + 550) {
+            check(reason == "commit_hold_too_short", "Cycle 19 UF-37 guard rejects forged short hold_ms fail-closed")
+        } else { check(false, "Cycle 19 UF-37 guard must reject forged short hold_ms") }
+        if let p = pktApprove {
+            if case .execute(let cmd, let steer, _, _) = cgGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, steerText: p.steerText, nowMs: cgBaseNow + 600) {
+                check(cmd == "approve_commit_gate" && steer == "cg-send-42@1250", "Cycle 19 UF-37 guard accepts valid approve_commit_gate")
+            } else { check(false, "Cycle 19 UF-37 guard should accept valid approve_commit_gate") }
+        }
+        if let p = pktDeny {
+            if case .execute(let cmd, let steer, _, _) = cgGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, steerText: p.steerText, nowMs: cgBaseNow + 750) {
+                check(cmd == "deny_commit_gate" && steer == "cg-send-42", "Cycle 19 UF-37 guard accepts deny_commit_gate")
+            } else { check(false, "Cycle 19 UF-37 guard should accept deny_commit_gate") }
+        }
+
+        var statusC19 = statusC18
+        statusC19.commitGate = cgParsed
+        let c19Bytes = try encoder.encode(statusC19)
+        let decodedC19 = try JSONDecoder().decode(RemoteStatus.self, from: c19Bytes)
+        check(decodedC19.commitGate == cgParsed, "Cycle 19 RemoteStatus roundtrips commitGate cleanly")
+
+        // Cycle 20: UF-38 Local-vs-Cloud Speed & Savings Comparison Pill
+        let lvcParsed = LocalVsCloudPillArbiter.parse([
+            "local_label": "Local Holo4 on /Users/demo/box",
+            "local_ms": 180,
+            "cloud_label": "Cloud sk-live-secret123",
+            "cloud_ms": 1440,
+            "cloud_tokens": 2450,
+            "zero_token_replays": 12,
+            "local_first_enabled": true,
+            "summary_line": "Saved on host.tailnet.ts.net with /Users/demo/file",
+        ])
+        check(lvcParsed != nil && lvcParsed?.localMs == 180 && lvcParsed?.localCloudTokens == 0 && lvcParsed?.cloudMs == 1440 && lvcParsed?.cloudTokens == 2450 && lvcParsed?.zeroTokenReplays == 12 && lvcParsed?.palette == "pilotSky", "Cycle 20 UF-38 parses Local-vs-Cloud metrics in pilotSky")
+        check(!(lvcParsed?.localLabel.contains("/Users/demo") ?? true) && !(lvcParsed?.cloudLabel.contains("sk-live-secret123") ?? true) && !(lvcParsed?.summaryLine.contains(".ts.net") ?? true), "Cycle 20 UF-38 scrubs paths, secrets, and tailnet hosts")
+        check((lvcParsed?.localBarFraction ?? 1.0) < (lvcParsed?.cloudBarFraction ?? 0.0), "Cycle 20 UF-38 mini-bar fraction reflects faster local latency")
+        let lvcNaN = LocalVsCloudPillArbiter.parse([
+            "local_ms": Double.nan,
+            "cloud_ms": Double.infinity,
+            "cloud_tokens": Double.nan,
+            "zero_token_replays": Double.infinity,
+            "local_first_enabled": false,
+        ])
+        check(lvcNaN != nil && lvcNaN?.localMs == 0 && lvcNaN?.cloudMs == 0 && lvcNaN?.cloudTokens == 0 && lvcNaN?.zeroTokenReplays == 0 && lvcNaN?.palette == "pilotViolet", "Cycle 20 UF-38 clamps NaN/Inf fail-closed to 0 and maps cloud mode to pilotViolet")
+        let lvcToggled = LocalVsCloudPillArbiter.applyLocalFirst(false, to: lvcParsed)
+        check(lvcToggled.localFirstEnabled == false && lvcToggled.palette == "pilotViolet", "Cycle 20 UF-38 applyLocalFirst toggles cleanly to pilotViolet")
+
+        var lvcGuard = PhoneRemoteCommandGuard(sessionEpoch: 10)
+        let lvcSeq = RemoteQuickSequencer(deviceID: "iphone-duo", sessionEpoch: 10)
+        let pktLvcOn = lvcSeq.build(.setLocalFirstMode(enabled: true), nowMs: 1_700_000_020_000)
+        let pktLvcOff = lvcSeq.build(.setLocalFirstMode(enabled: false), nowMs: 1_700_000_020_100)
+        check(pktLvcOn?.command == "set_local_first_mode" && pktLvcOn?.steerText == "on", "Cycle 20 UF-38 sequencer builds set_local_first_mode on")
+        check(pktLvcOff?.command == "set_local_first_mode" && pktLvcOff?.steerText == "off", "Cycle 20 UF-38 sequencer builds set_local_first_mode off")
+        if let p = pktLvcOn {
+            if case .execute(let cmd, let steer, _, _) = lvcGuard.process(deviceID: p.deviceID, sessionEpoch: p.sessionEpoch, cmdSeq: p.cmdSeq, sentMs: p.sentMs, command: p.command, steerText: p.steerText, nowMs: 1_700_000_020_050) {
+                check(cmd == "set_local_first_mode" && steer == "on", "Cycle 20 UF-38 guard accepts set_local_first_mode")
+            } else { check(false, "Cycle 20 UF-38 guard should accept set_local_first_mode") }
+        }
+        if case .reject(let reason, _) = lvcGuard.process(deviceID: "iphone-duo", sessionEpoch: 10, cmdSeq: 99, sentMs: 1_700_000_020_150, command: "set_local_first_mode", steerText: "bogus", nowMs: 1_700_000_020_200) {
+            check(reason == "invalid_local_first_flag", "Cycle 20 UF-38 guard rejects invalid local_first flag fail-closed")
+        } else { check(false, "Cycle 20 UF-38 guard must reject invalid local_first flag") }
+
+        var statusC20 = statusC19
+        statusC20.localVsCloud = lvcParsed
+        let c20Bytes = try encoder.encode(statusC20)
+        let decodedC20 = try JSONDecoder().decode(RemoteStatus.self, from: c20Bytes)
+        check(decodedC20.localVsCloud == lvcParsed, "Cycle 20 RemoteStatus roundtrips localVsCloud cleanly")
+
         if failures > 0 {
             print("RemoteQuickControlChecks: \(failures) failure(s)")
             exit(1)
         }
-        print("RemoteQuickControl checks passed (incl. E2E guard, local-models, efficiency, Hub admin sync, #307, DUO-01, #318, UF-23, UF-16, UF-24, UF-25, UF-26, #368, UF-27, AF-30, Speedometer, AF-43 GameShield, UF-29 GoalDigest, UF-30 WhatChanged, UF-31 DuplexRail)")
+        print("RemoteQuickControl checks passed (incl. E2E guard, local-models, efficiency, Hub admin sync, #307, DUO-01, #318, UF-23, UF-16, UF-24, UF-25, UF-26, #368, UF-27, AF-30, Speedometer, AF-43 GameShield, UF-29 GoalDigest, UF-30 WhatChanged, UF-31 DuplexRail, UF-32 GrowthCard, UF-33 PrivacyDrawer, UF-34 ModelSwitcher, UF-35 StreamHealth, UF-36 ActionTimeline, UF-37 CommitGate, UF-38 LocalVsCloud)")
     }
 }

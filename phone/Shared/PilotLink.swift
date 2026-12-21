@@ -236,6 +236,20 @@ struct RemoteStatus:Codable,Sendable{
     var changeDiff:RemoteChangeDiffSheet?=nil
     /// Backward-compatible UF-31 Full-Duplex Live Voice + Screen Barge-In Rail.
     var duplexVoiceRail:RemoteDuplexVoiceRail?=nil
+    /// Backward-compatible UF-32 Visual Progress & Speedometer Growth Card.
+    var growthCard:RemoteGrowthCard?=nil
+    /// Backward-compatible UF-33 Privacy Shield & 1-Tap Zero-Retention Wipe Drawer.
+    var privacyDrawer:RemotePrivacyShieldDrawer?=nil
+    /// Backward-compatible UF-34 Universal Model & Effort Switcher Pill.
+    var modelSwitcher:RemoteModelEffortSwitcher?=nil
+    /// Backward-compatible UF-35 Live Stream Health & Quality Control Strip.
+    var streamHealth:RemoteStreamHealthStrip?=nil
+    /// Backward-compatible UF-36 Plain-English Live Action Timeline & Safe Step-Recovery Drawer.
+    var actionTimeline:RemoteActionTimelineDrawer?=nil
+    /// Backward-compatible UF-37 Plain-English Commit-Gate Preview Card.
+    var commitGate:RemoteCommitGatePreview?=nil
+    /// Backward-compatible UF-38 Local-vs-Cloud Speed & Savings Comparison Pill.
+    var localVsCloud:RemoteLocalVsCloudPill?=nil
 }
 extension Data{
     mutating func pilotAppend<T:FixedWidthInteger>(_ raw:T){

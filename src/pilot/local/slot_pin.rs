@@ -649,6 +649,197 @@ pub fn verify_gguf_file_against_scorecard(
     verify_gguf_file_against_scorecard_with_cache(gguf_path, card, Some(&cache_path), bypass).0
 }
 
+/// Extracts a normalized version token (`v2`, `v2.1`, `v3`, `v4`, ...) from a GGUF/mmproj
+/// filename so mismatched version pairs (e.g. `v3` weights with `v2` mmproj) fail closed.
+pub fn extract_model_version_tag(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    for raw_tok in stem.split(|c: char| !c.is_ascii_alphanumeric() && c != '.') {
+        let tok = raw_tok.trim_matches('.');
+        let Some(rest) = tok.strip_prefix('v') else {
+            continue;
+        };
+        if !rest.is_empty()
+            && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            return Some(format!("v{rest}"));
+        }
+    }
+    None
+}
+
+/// Verifies a paired `mmproj` file on disk using the same stat-validated `0600` SHA-256 cache
+/// plus `pair_source_id` and filename version-tag mismatch guards (`v0.90.0`).
+pub fn verify_mmproj_file_against_pair_with_cache(
+    gguf_path: &Path,
+    mmproj_path: &Path,
+    expected_mmproj_bytes: Option<u64>,
+    expected_mmproj_sha256: Option<&str>,
+    pair_source_id: Option<&str>,
+    mmproj_source_id: Option<&str>,
+    cache_path: Option<&Path>,
+    bypass_cache: bool,
+) -> ProvenanceVerdict {
+    if !mmproj_path.is_file() {
+        return ProvenanceVerdict::Rejected {
+            reason: "mmproj_file_missing_or_unreadable",
+        };
+    }
+
+    if let Some(expected_pair) = pair_source_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(actual_pair) = mmproj_source_id.map(str::trim) {
+            if actual_pair.is_empty() || actual_pair != expected_pair {
+                return ProvenanceVerdict::Rejected {
+                    reason: "mmproj_pair_source_id_mismatch",
+                };
+            }
+        } else if let Some(parent) = mmproj_path.parent() {
+            let sidecar = parent.join("mmproj.pair_source_id");
+            if let Ok(raw) = std::fs::read_to_string(&sidecar) {
+                if raw.trim() != expected_pair {
+                    return ProvenanceVerdict::Rejected {
+                        reason: "mmproj_pair_source_id_mismatch",
+                    };
+                }
+            }
+        }
+    }
+
+    if let (Some(mv), Some(pv)) = (
+        extract_model_version_tag(gguf_path),
+        extract_model_version_tag(mmproj_path),
+    ) {
+        if mv != pv {
+            return ProvenanceVerdict::Rejected {
+                reason: "gguf_mmproj_version_tag_mismatch",
+            };
+        }
+    }
+
+    match (expected_mmproj_bytes, expected_mmproj_sha256) {
+        (Some(exp_bytes), Some(exp_sha)) => {
+            let Ok(meta) = std::fs::metadata(mmproj_path) else {
+                return ProvenanceVerdict::Rejected {
+                    reason: "mmproj_file_missing_or_unreadable",
+                };
+            };
+            if exp_bytes == 0 || meta.len() != exp_bytes {
+                return ProvenanceVerdict::Rejected {
+                    reason: "mmproj_byte_size_mismatch_or_truncated",
+                };
+            }
+            if !exp_sha.bytes().all(|b| b.is_ascii_hexdigit()) || exp_sha.len() != 64 {
+                return ProvenanceVerdict::Rejected {
+                    reason: "mmproj_sha256_mismatch",
+                };
+            }
+            let Ok(stamp) = stat_stamp_for_gguf(mmproj_path) else {
+                return ProvenanceVerdict::Rejected {
+                    reason: "mmproj_read_failed",
+                };
+            };
+            if stamp.size != exp_bytes {
+                return ProvenanceVerdict::Rejected {
+                    reason: "mmproj_byte_size_mismatch_or_truncated",
+                };
+            }
+            if !bypass_cache {
+                if let Some(cp) = cache_path {
+                    if let Ok(mut st) = global_sha256_cache().lock() {
+                        sync_cache_from_disk_if_changed(&mut st, cp);
+                        let cached_hit = st
+                            .cache
+                            .entries
+                            .get(&stamp.canonical_path)
+                            .filter(|entry| entry.stamp == stamp)
+                            .map(|entry| entry.full_sha256.clone());
+                        if let Some(cached_sha) = cached_hit {
+                            st.hits = st.hits.saturating_add(1);
+                            publish_sha256_cache_metrics(&st);
+                            return if ct_eq_hex(exp_sha, &cached_sha) {
+                                ProvenanceVerdict::VerifiedReady
+                            } else {
+                                ProvenanceVerdict::Rejected {
+                                    reason: "mmproj_sha256_mismatch",
+                                }
+                            };
+                        }
+                        st.misses = st.misses.saturating_add(1);
+                        publish_sha256_cache_metrics(&st);
+                    }
+                }
+            }
+            let Ok((actual_bytes, actual_sha)) = sha256_file(Path::new(&stamp.canonical_path))
+            else {
+                return ProvenanceVerdict::Rejected {
+                    reason: "mmproj_read_failed",
+                };
+            };
+            if actual_bytes != exp_bytes {
+                return ProvenanceVerdict::Rejected {
+                    reason: "mmproj_byte_size_mismatch_or_truncated",
+                };
+            }
+            if let Some(cp) = cache_path {
+                if let Ok(mut st) = global_sha256_cache().lock() {
+                    sync_cache_from_disk_if_changed(&mut st, cp);
+                    st.cache.version = SHA256_CACHE_VERSION;
+                    while st.cache.entries.len() >= MAX_SHA256_CACHE_ENTRIES {
+                        if let Some(first_key) = st.cache.entries.keys().next().cloned() {
+                            st.cache.entries.remove(&first_key);
+                        } else {
+                            break;
+                        }
+                    }
+                    st.cache.entries.insert(
+                        stamp.canonical_path.clone(),
+                        CachedGgufSha256 {
+                            stamp,
+                            full_sha256: actual_sha.clone(),
+                        },
+                    );
+                    save_persisted_sha256_cache(cp, &st.cache);
+                    st.loaded_disk_stamp = cache_disk_stamp(cp);
+                    publish_sha256_cache_metrics(&st);
+                }
+            }
+            if ct_eq_hex(exp_sha, &actual_sha) {
+                ProvenanceVerdict::VerifiedReady
+            } else {
+                ProvenanceVerdict::Rejected {
+                    reason: "mmproj_sha256_mismatch",
+                }
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => ProvenanceVerdict::Rejected {
+            reason: "incomplete_mmproj_integrity_pin",
+        },
+        (None, None) => ProvenanceVerdict::VerifiedReady,
+    }
+}
+
+pub fn verify_mmproj_file_against_pair(
+    gguf_path: &Path,
+    mmproj_path: &Path,
+    expected_mmproj_bytes: Option<u64>,
+    expected_mmproj_sha256: Option<&str>,
+    pair_source_id: Option<&str>,
+    mmproj_source_id: Option<&str>,
+) -> ProvenanceVerdict {
+    let cache_path = default_sha256_cache_path();
+    let bypass = force_full_gguf_hash_env();
+    verify_mmproj_file_against_pair_with_cache(
+        gguf_path,
+        mmproj_path,
+        expected_mmproj_bytes,
+        expected_mmproj_sha256,
+        pair_source_id,
+        mmproj_source_id,
+        Some(&cache_path),
+        bypass,
+    )
+}
+
 #[derive(Clone, Debug)]
 struct KvSlot {
     id_slot: usize,
@@ -1159,5 +1350,94 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn mmproj_pair_lock_rejects_source_id_version_and_sha_mismatches() {
+        let td = std::env::temp_dir().join(format!(
+            "pilot_mmproj_pair_lock_{}_{}",
+            std::process::id(),
+            crate::util::rand_token(6)
+        ));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+
+        let gguf_v3 = td.join("Holo-Pilot-4B-v3-Q4_K_M.gguf");
+        let mmproj_v3 = td.join("mmproj-Holo-Pilot-4B-v3-F16.gguf");
+        let mmproj_v2 = td.join("mmproj-Holo-Pilot-4B-v2-F16.gguf");
+        let cache_p = td.join("sha_cache.json");
+
+        std::fs::write(&gguf_v3, b"fake-v3-weights").unwrap();
+        std::fs::write(&mmproj_v3, b"fake-v3-mmproj-bytes").unwrap();
+        std::fs::write(&mmproj_v2, b"fake-v2-mmproj-bytes").unwrap();
+        let mm_sha = sha256_hex(b"fake-v3-mmproj-bytes");
+
+        // 1) Matching pair + SHA-256 + pair_source_id passes cleanly
+        assert_eq!(
+            verify_mmproj_file_against_pair_with_cache(
+                &gguf_v3,
+                &mmproj_v3,
+                Some(20),
+                Some(&mm_sha),
+                Some("holo-pilot-4b-v3-merged-bf16"),
+                Some("holo-pilot-4b-v3-merged-bf16"),
+                Some(&cache_p),
+                false,
+            ),
+            ProvenanceVerdict::VerifiedReady
+        );
+
+        // 2) Mismatched pair_source_id fails closed
+        assert_eq!(
+            verify_mmproj_file_against_pair_with_cache(
+                &gguf_v3,
+                &mmproj_v3,
+                Some(20),
+                Some(&mm_sha),
+                Some("holo-pilot-4b-v4-merged-bf16"),
+                Some("holo-pilot-4b-v3-merged-bf16"),
+                Some(&cache_p),
+                false,
+            ),
+            ProvenanceVerdict::Rejected {
+                reason: "mmproj_pair_source_id_mismatch"
+            }
+        );
+
+        // 3) Version-tag mismatch (v3 weights + v2 mmproj) fails closed even without SHA pin
+        assert_eq!(
+            verify_mmproj_file_against_pair_with_cache(
+                &gguf_v3,
+                &mmproj_v2,
+                None,
+                None,
+                None,
+                None,
+                Some(&cache_p),
+                false,
+            ),
+            ProvenanceVerdict::Rejected {
+                reason: "gguf_mmproj_version_tag_mismatch"
+            }
+        );
+
+        // 4) Tampered mmproj bytes fail SHA-256 check
+        assert_eq!(
+            verify_mmproj_file_against_pair_with_cache(
+                &gguf_v3,
+                &mmproj_v3,
+                Some(20),
+                Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                None,
+                None,
+                Some(&cache_p),
+                false,
+            ),
+            ProvenanceVerdict::Rejected {
+                reason: "mmproj_sha256_mismatch"
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

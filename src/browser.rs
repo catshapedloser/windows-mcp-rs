@@ -3118,7 +3118,7 @@ fn run_blocking(
         "open" => {
             invalidate_discovery_cache();
             let target_url = a.get("url").and_then(|v| v.as_str()).unwrap_or("about:blank");
-            // Chrome 136-158+ fast path: go straight to DevToolsActivePort WS Target.createTarget (zero 404 penalty)
+            // Chrome 136-158+ fast path: go straight to DevTools browser WS Target.createTarget (zero 404 penalty)
             if let Some(bws) = find_devtools_browser_ws(port) {
                 if let Ok(mut bsess) = WsCdp::connect(&bws, 5000) {
                     let res = bsess.call("Target.createTarget", json!({"url": target_url, "background": true}));
@@ -3127,13 +3127,18 @@ fn run_blocking(
                         let id = v["targetId"].as_str().unwrap_or("");
                         if !id.is_empty() {
                             track_agent_tab(id);
-                            return Ok(format!("Opened new tab id={id} url={target_url} [background via CDP Target.createTarget]"));
+                            let landed_url = await_opened_tab_ready(port, id, target_url);
+                            return Ok(format!("Opened new tab id={id} url={landed_url} [background via CDP Target.createTarget]"));
                         }
                     }
                 }
             }
-            let enc = url::form_urlencoded::byte_serialize(target_url.as_bytes()).collect::<String>();
-            let path = format!("/json/new?{enc}");
+            let safe_url = sanitize_cdp_new_url(target_url);
+            let path = if safe_url.is_empty() || safe_url == "about:blank" {
+                "/json/new".to_string()
+            } else {
+                format!("/json/new?{safe_url}")
+            };
             let resp = http_req(port, "PUT", &path, 5000)
                 .filter(|(c, _)| *c == 200)
                 .or_else(|| http_req(port, "GET", &path, 5000));
@@ -3145,7 +3150,11 @@ fn run_blocking(
             }
             let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let id = v["id"].as_str().unwrap_or("");
-            let url = v["url"].as_str().unwrap_or(target_url);
+            let url = if !id.is_empty() && target_url != "about:blank" {
+                await_opened_tab_ready(port, id, target_url)
+            } else {
+                v["url"].as_str().unwrap_or(target_url).to_string()
+            };
             { track_agent_tab(id); Ok(format!("Opened new tab id={id} url={url} [background via CDP /json/new]")) }
         }
 
@@ -4673,14 +4682,95 @@ pub(crate) fn build_wait_for_js(selector: &str, text: &str, timeout_ms: u64) -> 
     }
 }
 
+fn is_local_devtools_ws(ws: &str) -> bool {
+    ws.starts_with("ws://127.0.0.1:")
+        || ws.starts_with("ws://localhost:")
+        || ws.starts_with("ws://[::1]:")
+}
+
+/// Preserves scheme/host/path punctuation required by Chrome `/json/new?{url}` while
+/// stripping CR/LF control characters and encoding whitespace so HTTP request framing stays safe.
+fn sanitize_cdp_new_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch == '\r' || ch == '\n' {
+            break;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if ch == ' ' {
+            out.push_str("%20");
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Ensures a newly created tab commits `target_url` (and triggers `Page.navigate` once if
+/// custom-profile headless Chrome leaves the fresh target on `about:blank`), eliminating
+/// an extra `Browser(action="navigate")` round trip.
+fn await_opened_tab_ready(port: u16, target_id: &str, target_url: &str) -> String {
+    let want = target_url.trim();
+    if want.is_empty() || want == "about:blank" || target_id.is_empty() {
+        return want.to_string();
+    }
+    let tab_ws = format!("ws://127.0.0.1:{port}/devtools/page/{target_id}");
+    let Ok(mut sess) = WsCdp::connect(&tab_ws, 2500) else {
+        return want.to_string();
+    };
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(2500);
+    let mut nudged_nav = false;
+    let mut cur_url = want.to_string();
+    const OPEN_READY_JS: &str =
+        "JSON.stringify({r:document.readyState||'',u:location.href||''})";
+    let mut poll_ms = 15u64;
+    while Instant::now() < deadline {
+        if let Ok(Value::String(s)) = sess.eval_value(OPEN_READY_JS, false) {
+            if let Ok(d) = serde_json::from_str::<Value>(&s) {
+                let u = d["u"].as_str().unwrap_or("");
+                let r = d["r"].as_str().unwrap_or("");
+                if !u.is_empty() && u != "about:blank" {
+                    cur_url = u.to_string();
+                    if r == "complete" || r == "interactive" {
+                        break;
+                    }
+                } else if !nudged_nav && start.elapsed() >= Duration::from_millis(100) {
+                    let _ = sess.call("Page.navigate", json!({"url": want}));
+                    sess.execution_context_id = None;
+                    nudged_nav = true;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms + 15).min(60);
+    }
+    sess.close();
+    cur_url
+}
+
 fn find_devtools_browser_ws(port: u16) -> Option<String> {
-    candidate_ports(Some(port)).into_iter().find_map(|(p, _, _, ws_path)| {
+    if let Some(ws) = candidate_ports(Some(port)).into_iter().find_map(|(p, _, _, ws_path)| {
         if p == port {
             ws_path.map(|wp| format!("ws://127.0.0.1:{port}{wp}"))
         } else {
             None
         }
-    })
+    }) {
+        return Some(ws);
+    }
+    // Custom --user-data-dir / headless Chrome instances do not write DevToolsActivePort
+    // into the default system profile; query localhost /json/version instead.
+    let (code, body) = http_req(port, "GET", "/json/version", 1500)?;
+    if code != 200 {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&body).ok()?;
+    let ws = v.get("webSocketDebuggerUrl").and_then(|u| u.as_str())?;
+    is_local_devtools_ws(ws).then(|| ws.to_string())
 }
 
 pub fn list_tabs_on_port(port: u16) -> Result<Vec<TabInfo>, String> {
@@ -5541,6 +5631,68 @@ Footer: Terms | Privacy | Status | Docs | Copyright 2026";
         assert!(bad_msg.contains("value_cleared_by_page"), "{bad_msg}");
         assert!(!bad_msg.contains("SuperSecret"), "{bad_msg}");
         assert!(bad_msg.contains("<masked>"), "{bad_msg}");
+    }
+
+    #[test]
+    fn test_v090_find_devtools_browser_ws_json_version_fallback_and_url_sanitize() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        fn read_req_head(stream: &mut impl Read) -> String {
+            let (mut head, mut buf) = (Vec::new(), [0u8; 512]);
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
+            String::from_utf8_lossy(&head).into_owned()
+        }
+
+        // 1) Mock custom-profile headless Chrome serving /json/version on an ephemeral port
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_ws = format!("ws://127.0.0.1:{port}/devtools/browser/custom-profile-42");
+        let expected_ws_srv = expected_ws.clone();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let req = read_req_head(&mut stream);
+                assert!(req.starts_with("GET /json/version HTTP/1.1"), "{req}");
+                let body = format!(r#"{{"webSocketDebuggerUrl":"{expected_ws_srv}"}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        assert_eq!(find_devtools_browser_ws(port), Some(expected_ws));
+        srv.join().unwrap();
+
+        // 2) SSRF guard: reject non-localhost webSocketDebuggerUrl from /json/version
+        let bad_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bad_port = bad_listener.local_addr().unwrap().port();
+        let bad_srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = bad_listener.accept() {
+                let _ = read_req_head(&mut stream);
+                let body = r#"{"webSocketDebuggerUrl":"ws://169.254.169.254:9222/devtools/browser/bad"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        assert_eq!(find_devtools_browser_ws(bad_port), None);
+        bad_srv.join().unwrap();
+
+        // 3) /json/new fallback URL sanitization keeps scheme/host intact and strips CRLF injection
+        assert_eq!(
+            sanitize_cdp_new_url("http://127.0.0.1:8197/form?a=1&b=two words\r\nX-Injected: 1"),
+            "http://127.0.0.1:8197/form?a=1&b=two%20words"
+        );
     }
 
 }

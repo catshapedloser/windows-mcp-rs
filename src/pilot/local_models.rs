@@ -75,6 +75,14 @@ struct DiskScorecard {
     expected_gguf_bytes: Option<u64>,
     #[serde(default)]
     expected_gguf_sha256: Option<String>,
+    #[serde(default)]
+    expected_mmproj_bytes: Option<u64>,
+    #[serde(default)]
+    expected_mmproj_sha256: Option<String>,
+    #[serde(default)]
+    pair_source_id: Option<String>,
+    #[serde(default)]
+    mmproj_source_id: Option<String>,
 }
 
 impl InstalledLocalModel {
@@ -315,7 +323,7 @@ fn scan_models_dir(root: &Path, depth: u32, out: &mut Vec<InstalledLocalModel>) 
             files.push(path);
         }
     }
-    let projector_gb = files
+    let projector_path = files
         .iter()
         .filter(|p| {
             let n = p
@@ -324,8 +332,7 @@ fn scan_models_dir(root: &Path, depth: u32, out: &mut Vec<InstalledLocalModel>) 
                 .unwrap_or_default();
             n.contains("mmproj") && n.ends_with(".gguf")
         })
-        .map(|p| file_gb(p))
-        .min_by(|a, b| a.total_cmp(b));
+        .min_by(|a, b| file_gb(a).total_cmp(&file_gb(b)));
 
     for model in &files {
         let Some(fname) = model.file_name().map(|x| x.to_string_lossy().to_lowercase()) else {
@@ -334,10 +341,10 @@ fn scan_models_dir(root: &Path, depth: u32, out: &mut Vec<InstalledLocalModel>) 
         if !is_supported_quant(&fname) {
             continue;
         }
-        let Some(proj_gb) = projector_gb else {
+        let Some(proj_path) = projector_path else {
             continue;
         };
-        let total_gb = file_gb(model) + proj_gb;
+        let total_gb = file_gb(model) + file_gb(proj_path);
         let full_lower = model.to_string_lossy().to_lowercase();
 
         if let Some(parent) = model.parent() {
@@ -352,7 +359,7 @@ fn scan_models_dir(root: &Path, depth: u32, out: &mut Vec<InstalledLocalModel>) 
                     };
                     if !out.iter().any(|m| m.key == sc.key) {
                         let (integrity_verified, integrity_error) =
-                            match verify_model_file_before_boot(model) {
+                            match verify_model_pair_before_boot(model, proj_path) {
                                 Ok(verified) => (verified, None),
                                 Err(err) => (false, Some(err)),
                             };
@@ -631,6 +638,53 @@ pub fn verify_model_file_before_boot_with_strict(
             }
         }
     }
+}
+
+/// Verifies sibling `scorecard.json` provenance for BOTH GGUF weights and the paired
+/// `mmproj` projector (`expected_mmproj_bytes` / `expected_mmproj_sha256` / `pair_source_id` /
+/// version-tag lock) before scanning or booting `llama-server` (`AF-34` + `v0.90.0`).
+pub fn verify_model_pair_before_boot_with_strict(
+    gguf_path: &Path,
+    mmproj_path: &Path,
+    strict: bool,
+) -> Result<bool, String> {
+    let gguf_verified = verify_model_file_before_boot_with_strict(gguf_path, strict)?;
+    let (exp_mm_bytes, exp_mm_sha, pair_id, mm_id) = gguf_path
+        .parent()
+        .and_then(|p| std::fs::read_to_string(p.join("scorecard.json")).ok())
+        .and_then(|raw| serde_json::from_str::<DiskScorecard>(&raw).ok())
+        .map(|sc| {
+            (
+                sc.expected_mmproj_bytes,
+                sc.expected_mmproj_sha256,
+                sc.pair_source_id,
+                sc.mmproj_source_id,
+            )
+        })
+        .unwrap_or((None, None, None, None));
+
+    match super::local_slot_pin::verify_mmproj_file_against_pair(
+        gguf_path,
+        mmproj_path,
+        exp_mm_bytes,
+        exp_mm_sha.as_deref(),
+        pair_id.as_deref(),
+        mm_id.as_deref(),
+    ) {
+        super::local_slot_pin::ProvenanceVerdict::VerifiedReady => Ok(gguf_verified),
+        super::local_slot_pin::ProvenanceVerdict::Rejected { reason } => Err(reason.to_owned()),
+    }
+}
+
+/// Checks `PILOT_STRICT_SCORECARD=1` and verifies both GGUF + paired `mmproj` (`v0.90.0`).
+pub fn verify_model_pair_before_boot(
+    gguf_path: &Path,
+    mmproj_path: &Path,
+) -> Result<bool, String> {
+    let strict = std::env::var("PILOT_STRICT_SCORECARD")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"));
+    verify_model_pair_before_boot_with_strict(gguf_path, mmproj_path, strict)
 }
 
 /// Checks `PILOT_STRICT_SCORECARD=1` and verifies `gguf_path` provenance (`AF-34`).
@@ -927,5 +981,82 @@ mod tests {
         assert!(!settled.refreshing);
         assert_eq!(settled.active_key.as_deref(), Some("holo-pilot-4b-v2.1"));
         assert_eq!(scan_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn pair_lock_blocks_mismatched_mmproj_and_accepts_verified_pair() {
+        let td = std::env::temp_dir().join(format!(
+            "pilot_local_pair_boot_{}_{}",
+            std::process::id(),
+            crate::util::rand_token(6)
+        ));
+        let _ = std::fs::remove_dir_all(&td);
+        std::fs::create_dir_all(&td).unwrap();
+
+        let gguf = td.join("Holo-Pilot-4B-v3-Q4_K_M.gguf");
+        let mmproj_ok = td.join("mmproj-Holo-Pilot-4B-v3-F16.gguf");
+        let mmproj_old = td.join("mmproj-Holo-Pilot-4B-v2-F16.gguf");
+        std::fs::write(&gguf, b"gguf-v3-payload").unwrap();
+        std::fs::write(&mmproj_ok, b"mmproj-v3-payload").unwrap();
+        std::fs::write(&mmproj_old, b"mmproj-v2-payload").unwrap();
+
+        let gguf_sha = super::super::local_slot_pin::sha256_hex(b"gguf-v3-payload");
+        let mm_sha = super::super::local_slot_pin::sha256_hex(b"mmproj-v3-payload");
+
+        std::fs::write(
+            td.join("scorecard.json"),
+            serde_json::json!({
+                "key": "holo-pilot-4b-v3",
+                "frozen_37_pass": 32,
+                "frozen_37_harm": 0,
+                "screenspot_2look_pct": 80.0,
+                "total_gb": 3.41,
+                "expected_gguf_bytes": 15,
+                "expected_gguf_sha256": gguf_sha,
+                "expected_mmproj_bytes": 17,
+                "expected_mmproj_sha256": mm_sha,
+                "pair_source_id": "v3-merged-bf16",
+                "mmproj_source_id": "v3-merged-bf16"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Matching pair verifies cleanly
+        assert_eq!(
+            verify_model_pair_before_boot_with_strict(&gguf, &mmproj_ok, true),
+            Ok(true)
+        );
+        // Cross-version mmproj (v2) rejected fail-closed
+        assert_eq!(
+            verify_model_pair_before_boot_with_strict(&gguf, &mmproj_old, true),
+            Err("gguf_mmproj_version_tag_mismatch".into())
+        );
+
+        // Mismatched pair_source_id rejected fail-closed
+        std::fs::write(
+            td.join("scorecard.json"),
+            serde_json::json!({
+                "key": "holo-pilot-4b-v3",
+                "frozen_37_pass": 32,
+                "frozen_37_harm": 0,
+                "screenspot_2look_pct": 80.0,
+                "total_gb": 3.41,
+                "expected_gguf_bytes": 15,
+                "expected_gguf_sha256": gguf_sha,
+                "expected_mmproj_bytes": 17,
+                "expected_mmproj_sha256": mm_sha,
+                "pair_source_id": "v4-merged-bf16",
+                "mmproj_source_id": "v3-merged-bf16"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_model_pair_before_boot_with_strict(&gguf, &mmproj_ok, true),
+            Err("mmproj_pair_source_id_mismatch".into())
+        );
+
+        let _ = std::fs::remove_dir_all(&td);
     }
 }

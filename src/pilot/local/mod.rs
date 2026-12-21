@@ -72,15 +72,39 @@ struct Files {
     projector: PathBuf,
 }
 
+fn find_llama_server() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("PILOT_LLAMA_SERVER_BIN").map(PathBuf::from) {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let managed = crate::config::config_dir().join("bin").join("llama-server");
+    if managed.is_file() {
+        return Some(managed);
+    }
+    for fixed in ["/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"] {
+        let p = PathBuf::from(fixed);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let p = dir.join("llama-server");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 fn files() -> Option<Files> {
-    let server = ["/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())?;
+    let server = find_llama_server()?;
     let named = std::env::var_os("PILOT_LOCAL_MODEL").map(PathBuf::from);
     let (model, projector) = match named {
-        Some(folder) => find_gguf_pair(&folder)?,
-        None => pick::best().or_else(|| {
+        Some(folder) if folder.is_dir() => find_gguf_pair(&folder)?,
+        _ => pick::best().or_else(|| {
             let folder = PathBuf::from(std::env::var_os("HOME")?).join(".lmstudio/models/Hcompany/Holo4-35B-A3B-GGUF");
             find_gguf_pair(&folder)
         })?,
@@ -136,8 +160,8 @@ fn spawn(files: &Files, log: &Path) -> Result<Runner, String> {
     let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(fail)?.port();
     let key = secret().map_err(fail)?;
     let log = std::fs::File::create(log).map_err(fail)?;
-    let child = Command::new(&files.server)
-        .arg("-m")
+    let mut cmd = Command::new(&files.server);
+    cmd.arg("-m")
         .arg(&files.model)
         .arg("--mmproj")
         .arg(&files.projector)
@@ -147,9 +171,19 @@ fn spawn(files: &Files, log: &Path) -> Result<Runner, String> {
         .stdin(Stdio::null())
         .stdout(log.try_clone().map_err(fail)?)
         .stderr(log)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(fail)?;
+        .kill_on_drop(true);
+    // Preserve sibling libggml-*.dylib resolution when llama-server is reached through a symlink.
+    if let Ok(canon) = std::fs::canonicalize(&files.server) {
+        if let Some(lib_dir) = canon.parent() {
+            let lib_s = lib_dir.to_string_lossy();
+            let merged = match std::env::var("DYLD_LIBRARY_PATH") {
+                Ok(prev) if !prev.trim().is_empty() => format!("{lib_s}:{prev}"),
+                _ => lib_s.into_owned(),
+            };
+            cmd.env("DYLD_LIBRARY_PATH", merged);
+        }
+    }
+    let child = cmd.spawn().map_err(fail)?;
     if let Some(pid) = child.id() {
         let _ = std::fs::write(state_file(PID), pid.to_string());
     }
@@ -171,8 +205,8 @@ async fn ready(runner: &Shared) -> Result<(String, String), String> {
         return Ok((r.url.clone(), r.key.clone()));
     }
     let files = files().ok_or("The local model is not on this Mac.")?;
-    super::local_models::verify_model_file_before_boot(&files.model)
-        .map_err(|why| format!("Refusing to boot local GGUF ({why})."))?;
+    super::local_models::verify_model_pair_before_boot(&files.model, &files.projector)
+        .map_err(|why| format!("Refusing to boot local GGUF pair ({why})."))?;
     let log_path = state_file("llama.log");
     let mut started = spawn(&files, &log_path)?;
     let web = web();
@@ -367,9 +401,151 @@ pub async fn serve() -> std::io::Result<()> {
     }
     // Anything still loading ends with the runtime, which kills the server.
     if let Ok(mut held) = runner.try_lock() {
-        if held.take().is_some() {
+        if let Some(mut r) = held.take() {
+            let _ = r.child.kill().await;
+            let _ = r.child.wait().await;
             let _ = std::fs::remove_file(state_file(PID));
         }
     }
     Ok(())
+}
+
+/// Self-contained CLI probe (`--local-probe`) that verifies the GGUF + mmproj pair,
+/// boots `llama-server` with Pilot's live Metal 4 flags, runs real text (+ optional
+/// vision grounding) inference, and cleanly shuts down `llama-server` (`0` resident RAM).
+pub async fn run_local_probe(
+    prompt: Option<&str>,
+    image_path: Option<&Path>,
+    vision_prompt: Option<&str>,
+) -> Result<Value, String> {
+    use base64::Engine as _;
+
+    let t_total = Instant::now();
+    let files = files().ok_or_else(|| "local_model_or_llama_server_not_found".to_string())?;
+    let t_verify = Instant::now();
+    let verified_sha256 = super::local_models::verify_model_pair_before_boot(
+        &files.model,
+        &files.projector,
+    )?;
+    let verify_ms = t_verify.elapsed().as_millis() as u64;
+
+    let runner = Shared::default();
+    let t_boot = Instant::now();
+    let boot_res = ready(&runner).await;
+    if let Err(err) = boot_res {
+        let mut held = runner.lock().await;
+        if let Some(mut r) = held.take() {
+            let _ = r.child.kill().await;
+            let _ = r.child.wait().await;
+            let _ = std::fs::remove_file(state_file(PID));
+        }
+        return Err(err);
+    }
+    let boot_ms = t_boot.elapsed().as_millis() as u64;
+
+    let text_prompt = prompt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Reply with OK and nothing else.");
+    let text_body = json!({
+        "model": "local",
+        "messages": [{"role": "user", "content": text_prompt}],
+        "max_tokens": 64,
+        "temperature": 0.0,
+        "chat_template_kwargs": {"enable_thinking": false}
+    });
+    let t_text = Instant::now();
+    let text_res = ask(&runner, &text_body).await;
+    let text_ms = t_text.elapsed().as_millis() as u64;
+
+    let mut vision_json = Value::Null;
+    if text_res.is_ok() {
+        if let Some(img_path) = image_path {
+            let bytes = std::fs::read(img_path)
+                .map_err(|e| format!("failed to read probe image {}: {e}", img_path.display()));
+            match bytes {
+                Ok(raw) => {
+                    let mime = match img_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("jpg" | "jpeg") => "image/jpeg",
+                        Some("webp") => "image/webp",
+                        _ => "image/png",
+                    };
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+                    let data_url = format!("data:{mime};base64,{b64}");
+                    let v_target = vision_prompt
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("the main button");
+                    let vision_body = aim::question(&data_url, v_target);
+                    let t_vis = Instant::now();
+                    let v_res = ask(&runner, &vision_body).await;
+                    let vision_ms = t_vis.elapsed().as_millis() as u64;
+                    vision_json = match v_res {
+                        Ok(val) => json!({
+                            "ok": true,
+                            "ms": vision_ms,
+                            "reply": val.pointer("/choices/0/message/content").and_then(|v| v.as_str()).unwrap_or(""),
+                            "predicted_tokens": val.pointer("/timings/predicted_n").and_then(|v| v.as_u64()),
+                            "tok_per_sec": val.pointer("/timings/predicted_per_second").and_then(|v| v.as_f64()),
+                            "prompt_ms": val.pointer("/timings/prompt_ms").and_then(|v| v.as_f64()),
+                        }),
+                        Err(e) => json!({"ok": false, "ms": vision_ms, "error": e}),
+                    };
+                }
+                Err(e) => {
+                    vision_json = json!({"ok": false, "error": e});
+                }
+            }
+        }
+    }
+
+    // Always cleanly shut down llama-server so idle resident RAM returns immediately to 0.
+    let mut shutdown_clean = false;
+    {
+        let mut held = runner.lock().await;
+        if let Some(mut r) = held.take() {
+            let _ = r.child.kill().await;
+            let _ = r.child.wait().await;
+            let _ = std::fs::remove_file(state_file(PID));
+            shutdown_clean = true;
+        }
+    }
+
+    let text_val = text_res?;
+    let model_name = files
+        .model
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mmproj_name = files
+        .projector
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    Ok(json!({
+        "ok": true,
+        "model_file": model_name,
+        "mmproj_file": mmproj_name,
+        "verified_sha256": verified_sha256,
+        "pair_lock_ok": true,
+        "server_args": flags::SERVER_ARGS,
+        "verify_ms": verify_ms,
+        "boot_ms": boot_ms,
+        "text": {
+            "ms": text_ms,
+            "reply": text_val.pointer("/choices/0/message/content").and_then(|v| v.as_str()).unwrap_or(""),
+            "predicted_tokens": text_val.pointer("/timings/predicted_n").and_then(|v| v.as_u64()),
+            "tok_per_sec": text_val.pointer("/timings/predicted_per_second").and_then(|v| v.as_f64()),
+            "prompt_ms": text_val.pointer("/timings/prompt_ms").and_then(|v| v.as_f64()),
+        },
+        "vision": vision_json,
+        "shutdown_clean": shutdown_clean,
+        "total_ms": t_total.elapsed().as_millis() as u64
+    }))
 }

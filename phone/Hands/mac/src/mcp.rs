@@ -25,7 +25,19 @@ Anything that showed and left while the lines ran is reported as Seen meanwhile.
 
 fn tool() -> Value {
     let mut props = serde_json::Map::new();
-    props.insert("action".into(), json!({"type": "string", "enum": ["look", "find", "act", "batch", "form_fill", "screen_delta", "crop_png", "collect_list", "clipboard_get", "clipboard_set", "press_keys", "wait_for", "assert_screen", "scroll_to", "double_tap", "long_press", "drag", "swipe", "read_value", "home", "edge_back", "open_app", "screenshot", "strip", "replay", "watch", "apps", "status", "annotate", "annotate_clear"]}));
+    props.insert("action".into(), json!({"type": "string", "enum": ["look", "find", "find_element", "gesture", "app_state", "read_alerts", "dismiss_alert", "read_controls", "set_control", "device_metrics", "press_hardware", "set_picker", "list_links", "act", "batch", "focused_input", "form_fill", "screen_delta", "crop_png", "collect_list", "clipboard_get", "clipboard_set", "press_keys", "wait_for", "assert_screen", "open_url", "read_table", "scroll_to", "double_tap", "long_press", "drag", "swipe", "read_value", "home", "edge_back", "open_app", "screenshot", "strip", "replay", "watch", "apps", "status", "annotate", "annotate_clear"]}));
+    props.insert("value".into(), json!({"description": "for set_control (switch/slider/segmented/stepper) or set_picker (target UIPickerView wheel value)"}));
+    props.insert("wheel_index".into(), json!({"type": "integer", "description": "for set_picker: optional 0-based picker wheel index (0..8, default 0)"}));
+    props.insert("control_action".into(), json!({"type": "string", "enum": ["increment", "decrement"], "description": "for set_control on stepper: increment or decrement"}));
+    props.insert("button".into(), json!({"type": "string", "description": "for dismiss_alert (exact non-destructive button label) or press_hardware (allowlisted: volume_up, volume_down, home, app_switcher)"}));
+    props.insert("role".into(), json!({"type": "string", "description": "for find_element: optional UI role/kind filter (e.g. button, textfield, cell)"}));
+    props.insert("identifier".into(), json!({"type": "string", "description": "for find_element: optional accessibilityIdentifier or label filter"}));
+    props.insert("auto_scroll".into(), json!({"type": "integer", "description": "for find_element: bounded auto-scroll flicks to locate off-screen items (0..5, default 0)"}));
+    props.insert("max_matches".into(), json!({"type": "integer", "description": "for find_element: max matching elements to return (1..20, default 10)"}));
+    props.insert("gesture".into(), json!({"type": "string", "enum": ["double_tap", "long_press", "pinch"], "description": "for gesture: precision gesture type"}));
+    props.insert("element_id".into(), json!({"type": "integer", "description": "for gesture: target element numeric id from outline/find_element"}));
+    props.insert("duration_ms".into(), json!({"type": "integer", "description": "for gesture long_press: press duration in milliseconds (200..3000, default 800)"}));
+    props.insert("scale".into(), json!({"type": "number", "description": "for gesture pinch: pinch scale factor (0.25..4.0, default 2.0)"}));
     props.insert("shapes".into(), json!({"type": "array", "items": {"type": "object"}, "description": "for annotate, in screen points"}));
     props.insert("region".into(), json!({"type": "array", "items": {"type": "integer"}, "description": "for screenshot or crop_png: [x, y, width, height] in screen points"}));
     props.insert("padding".into(), json!({"type": "integer", "description": "for crop_png with target: extra margin in screen points around the element (0..80, default 8)"}));
@@ -38,9 +50,11 @@ fn tool() -> Value {
     props.insert("must_contain".into(), json!({"type": "array", "items": {"type": "string"}, "description": "for assert_screen: 1..16 strings that must appear on the live screen (secure fields masked)"}));
     props.insert("must_not_contain".into(), json!({"type": "array", "items": {"type": "string"}, "description": "for assert_screen: 1..16 strings that must not appear on the live screen"}));
     props.insert("expected_app".into(), json!({"type": "string", "description": "for assert_screen: expected foreground bundle id or app name"}));
+    props.insert("url".into(), json!({"type": "string", "description": "for open_url: public https:// URL or explicit safe app deep-link scheme"}));
+    props.insert("max_rows".into(), json!({"type": "integer", "description": "for read_table: maximum structured table/list rows to return (1..100, default 50)"}));
     props.insert("tag".into(), json!({"type": "string", "description": "for annotate_clear: only marks with this tag"}));
     props.insert("lines".into(), json!({"type": "array", "items": {"type": "string"}, "description": "for act"}));
-    props.insert("steps".into(), json!({"type": "array", "items": {"type": "object"}, "description": "for batch: 1..24 structured steps ({op: tap|type|scroll|wait|key|expect|gone, ...}; type supports clear:true for single-round-trip clear+type)"}));
+    props.insert("steps".into(), json!({"type": "array", "items": {"type": "object"}, "description": "for batch: 1..16 structured sub-verb steps (tap, type, press_keys, wait_for, scroll, swipe, read_value, assert_screen, screen_delta, home, edge_back, wait, key, expect, gone; recursive batch blocked)"}));
     props.insert("stop_on_drift".into(), json!({"type": "boolean", "description": "for batch: stop cleanly if a non-navigating step drifts to another app (default true)"}));
     props.insert("text".into(), json!({"type": "string", "description": "for wait_for or scroll_to: target text to wait for or scroll into view, returning fresh frame and matched label/rect"}));
     props.insert("gone".into(), json!({"type": "string", "description": "for wait_for: wait until this text disappears from screen, returning fresh frame"}));
@@ -156,6 +170,27 @@ fn call(args: &Value, handed: &mut Handed) -> Result<Value, String> {
             result["isError"] = json!(reply["ok"] != true || reply["passed"] == false);
             Ok(result)
         }
+        "open_url" => {
+            let url = compile_open_url_args(args)?;
+            let reply = session.open_url_bound(&url, args["frame"].as_str())?;
+            handed.acted(&reply);
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "read_table" => {
+            let max_rows = compile_read_table_args(args)?;
+            let reply = session.read_table_bound(max_rows, args["frame"].as_str())?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "focused_input" => {
+            let reply = session.focused_input_bound(args["frame"].as_str())?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
         "scroll_to" => {
             let (want_text, direction, max_flicks) = compile_scroll_to_args(args)?;
             let reply = session.scroll_to(&want_text, &direction, max_flicks)?;
@@ -167,6 +202,89 @@ fn call(args: &Value, handed: &mut Handed) -> Result<Value, String> {
         "find" => {
             let (query, word_boundary, limit) = compile_find_args(args)?;
             let reply = session.find_controls(&query, word_boundary, limit)?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "find_element" => {
+            let payload = compile_find_element_payload(args)?;
+            let reply = session.find_element_payload(&payload)?;
+            handed.acted(&reply);
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "gesture" => {
+            let payload = compile_gesture_payload(args)?;
+            let reply = session.gesture_payload(&payload, args["see"].as_bool())?;
+            handed.acted(&reply);
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            if let (Some(picture), Some(content)) = (reply["see"].as_str(), result["content"].as_array_mut()) {
+                content.push(json!({"type": "image", "mimeType": "image/jpeg", "data": picture}));
+            }
+            Ok(result)
+        }
+        "app_state" => {
+            let bundle_id = compile_app_state_args(args)?;
+            let reply = session.app_state(&bundle_id)?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "read_alerts" => {
+            let reply = session.read_alerts_bound(args["frame"].as_str())?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "dismiss_alert" => {
+            let button = compile_dismiss_alert_args(args)?;
+            let reply = session.dismiss_alert_bound(&button, args["frame"].as_str())?;
+            handed.acted(&reply);
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "read_controls" => {
+            let reply = session.read_controls_bound(args["frame"].as_str())?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "set_control" => {
+            let payload = compile_set_control_payload(args)?;
+            let reply = session.set_control_payload(&payload)?;
+            handed.acted(&reply);
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "device_metrics" => {
+            let reply = session.device_metrics_bound(args["frame"].as_str())?;
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "press_hardware" => {
+            let button = compile_press_hardware_args(args)?;
+            let reply = session.press_hardware_bound(&button, args["frame"].as_str())?;
+            handed.acted(&reply);
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "set_picker" => {
+            let payload = compile_set_picker_payload(args)?;
+            let reply = session.set_picker_payload(&payload)?;
+            handed.acted(&reply);
+            let mut result = text(told(&reply));
+            result["isError"] = json!(reply["ok"] != true);
+            Ok(result)
+        }
+        "list_links" => {
+            let max_items = compile_list_links_args(args)?;
+            let reply = session.list_links_bound(max_items, args["frame"].as_str())?;
             let mut result = text(told(&reply));
             result["isError"] = json!(reply["ok"] != true);
             Ok(result)
@@ -368,11 +486,11 @@ fn lines_for(action: &str, args: &Value) -> Result<Vec<String>, String> {
     }
 }
 
-/// Validates and normalizes structured `batch` steps before sending `POST /batch`.
+/// Validates and normalizes structured `batch` steps (`1..=16`, blocking recursive `batch` & unknown ops).
 fn compile_batch_steps(args: &Value) -> Result<Vec<Value>, String> {
     let raw = args["steps"].as_array().ok_or("batch needs steps")?;
-    if raw.is_empty() || raw.len() > 24 {
-        return Err("batch needs between 1 and 24 steps".into());
+    if raw.is_empty() || raw.len() > 16 {
+        return Err("batch needs between 1 and 16 steps".into());
     }
     let mut out = Vec::with_capacity(raw.len());
     for (idx, item) in raw.iter().enumerate() {
@@ -383,6 +501,9 @@ fn compile_batch_steps(args: &Value) -> Result<Vec<Value>, String> {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| format!("step {} missing op", idx + 1))?;
+        if op == "batch" {
+            return Err(format!("step {} recursive batch is forbidden", idx + 1));
+        }
         let mut norm = serde_json::Map::new();
         norm.insert("op".into(), json!(op));
         if let Some(ef) = obj.get("expected_frame").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -410,6 +531,47 @@ fn compile_batch_steps(args: &Value) -> Result<Vec<Value>, String> {
                     norm.insert("clear".into(), json!(true));
                 }
             }
+            "press_keys" => {
+                let keys = compile_press_keys_args(item)?;
+                norm.insert("keys".into(), json!(keys));
+            }
+            "wait_for" => {
+                let wf = compile_wait_for_payload(item)?;
+                if let Some(map) = wf.as_object() {
+                    for (k, v) in map {
+                        norm.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            "swipe" => {
+                let sw = compile_drag_args(item, true)?;
+                if let Some(map) = sw.as_object() {
+                    for (k, v) in map {
+                        norm.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            "read_value" => {
+                let (target, coords, max_chars) = compile_read_value_args(item)?;
+                norm.insert("max_chars".into(), json!(max_chars));
+                if let Some(t) = target { norm.insert("target".into(), json!(t)); }
+                if let Some((x, y)) = coords { norm.insert("x".into(), json!(x)); norm.insert("y".into(), json!(y)); }
+            }
+            "assert_screen" => {
+                let (mc, mnc, app) = compile_assert_screen_args(item)?;
+                norm.insert("must_contain".into(), json!(mc));
+                norm.insert("must_not_contain".into(), json!(mnc));
+                if let Some(a) = app { norm.insert("expected_app".into(), json!(a)); }
+            }
+            "screen_delta" => {
+                if let Some(sf) = obj.get("since_frame").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    norm.insert("since_frame".into(), json!(sf));
+                }
+                if let Some(ml) = obj.get("max_lines").and_then(Value::as_u64) {
+                    norm.insert("max_lines".into(), json!(ml.clamp(10, 200)));
+                }
+            }
+            "home" | "edge_back" => {}
             "scroll" => {
                 if let Some(to) = obj.get("to").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
                     norm.insert("to".into(), json!(to));
@@ -592,6 +754,170 @@ fn compile_assert_screen_args(args: &Value) -> Result<(Vec<String>, Vec<String>,
     Ok((must_contain, must_not_contain, expected_app))
 }
 
+fn is_blocked_ipv4_octets(o0: u8, o1: u8) -> bool {
+    o0 == 0
+        || o0 == 10
+        || o0 == 127
+        || o0 >= 224
+        || (o0 == 169 && o1 == 254)
+        || (o0 == 172 && (16..=31).contains(&o1))
+        || (o0 == 192 && o1 == 168)
+        || (o0 == 100 && (64..=127).contains(&o1))
+}
+
+fn parse_ipv4_part(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return u32::from_str_radix(&part[1..], 8).ok();
+    }
+    part.parse::<u32>().ok()
+}
+
+fn is_blocked_numeric_ipv4_host(host: &str) -> bool {
+    let parts: Vec<&str> = host.split('.').collect();
+    if !(1..=4).contains(&parts.len()) {
+        return false;
+    }
+    let mut nums = Vec::with_capacity(parts.len());
+    for p in parts {
+        let Some(v) = parse_ipv4_part(p) else { return false };
+        nums.push(v);
+    }
+    let addr: u32 = match nums.as_slice() {
+        [a] => *a,
+        [a, b] => {
+            if *a > 0xff || *b > 0xff_ffff { return true; }
+            (*a << 24) | *b
+        }
+        [a, b, c] => {
+            if *a > 0xff || *b > 0xff || *c > 0xffff { return true; }
+            (*a << 24) | (*b << 16) | *c
+        }
+        [a, b, c, d] => {
+            if *a > 0xff || *b > 0xff || *c > 0xff || *d > 0xff { return true; }
+            (*a << 24) | (*b << 16) | (*c << 8) | *d
+        }
+        _ => return true,
+    };
+    is_blocked_ipv4_octets(((addr >> 24) & 0xff) as u8, ((addr >> 16) & 0xff) as u8)
+}
+
+fn is_blocked_ipv6_literal(inner: &str) -> bool {
+    if inner.is_empty() || inner.contains('%') {
+        return true;
+    }
+    let Ok(addr) = inner.parse::<std::net::Ipv6Addr>() else {
+        return true;
+    };
+    let b = addr.octets();
+    if addr.is_unspecified() || addr.is_loopback() || addr.is_multicast() {
+        return true;
+    }
+    if b[0] == 0xfe && (b[1] & 0xc0) == 0x80 {
+        return true;
+    }
+    if (b[0] & 0xfe) == 0xfc {
+        return true;
+    }
+    if let Some(v4) = addr.to_ipv4_mapped() {
+        let o = v4.octets();
+        return is_blocked_ipv4_octets(o[0], o[1]);
+    }
+    if b[0..12].iter().all(|&x| x == 0) {
+        return is_blocked_ipv4_octets(b[12], b[13]);
+    }
+    false
+}
+
+/// Fail-closed URL validator for `open_url` matching `Acts.validateSafeOpenURL`.
+fn compile_open_url_args(args: &Value) -> Result<String, String> {
+    const SAFE_APP_SCHEMES: &[&str] = &[
+        "shortcuts", "calshow", "mobilenotes", "music", "podcasts",
+        "maps", "weather", "x-apple-reminderkit", "photos-redirect",
+        "applenews", "books", "clock-alarm", "clock-timer", "pilotremote",
+    ];
+    let raw = args["url"].as_str().map(str::trim).ok_or("open_url needs url")?;
+    if raw.is_empty() || raw.len() > 2_048 || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("open_url rejected invalid url".into());
+    }
+    let Some((scheme_raw, after)) = raw.split_once(':') else {
+        return Err("open_url rejected url without scheme".into());
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme == "https" {
+        let Some(rest) = after.strip_prefix("//") else {
+            return Err("open_url rejected malformed https url".into());
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return Err("open_url rejected authority with userinfo or empty host".into());
+        }
+        if let Some(after_open) = authority.strip_prefix('[') {
+            let Some((inner, tail)) = after_open.split_once(']') else {
+                return Err("open_url rejected malformed IPv6 bracket".into());
+            };
+            if !tail.is_empty() {
+                let port_ok = tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()).is_some_and(|p| p > 0);
+                if !port_ok {
+                    return Err("open_url rejected invalid IPv6 port".into());
+                }
+            }
+            if is_blocked_ipv6_literal(inner) {
+                return Err("open_url rejected private, loopback, or metadata IPv6 host".into());
+            }
+        } else {
+            let (host_raw, port_raw) = match authority.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (authority, None),
+            };
+            if let Some(p) = port_raw {
+                if !p.parse::<u16>().ok().is_some_and(|n| n > 0) {
+                    return Err("open_url rejected invalid port".into());
+                }
+            }
+            let host = host_raw.to_ascii_lowercase();
+            if host.is_empty()
+                || host == "localhost"
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || host.ends_with(".internal")
+                || host.ends_with(".ts.net")
+                || host.starts_with('.')
+                || host.ends_with('.')
+                || host.contains("..")
+                || is_blocked_numeric_ipv4_host(&host)
+                || !host.contains('.')
+            {
+                return Err("open_url rejected private, loopback, or metadata host".into());
+            }
+        }
+        return Ok(raw.to_string());
+    }
+    if SAFE_APP_SCHEMES.contains(&scheme.as_str()) {
+        return Ok(raw.to_string());
+    }
+    Err(format!("open_url rejected unsafe scheme {scheme}"))
+}
+
+/// Validates and clamps `read_table` arguments (`max_rows` in `1..=100`, default `50`).
+fn compile_read_table_args(args: &Value) -> Result<u64, String> {
+    match args.get("max_rows") {
+        None | Some(Value::Null) => Ok(50),
+        Some(v) => {
+            let n = v.as_u64().ok_or("read_table max_rows must be a positive integer")?;
+            if n == 0 {
+                return Err("read_table max_rows must be >= 1".into());
+            }
+            Ok(n.clamp(1, 100))
+        }
+    }
+}
+
 /// Validates and clamps `scroll_to` arguments before sending `POST /scroll_to`.
 fn compile_scroll_to_args(args: &Value) -> Result<(String, String, u64), String> {
     let want_text = args["text"]
@@ -724,6 +1050,126 @@ fn compile_drag_args(args: &Value, is_swipe: bool) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// Validates and normalizes `find_element` arguments (`auto_scroll` `0..=5`, `max_matches` `1..=20`).
+fn compile_find_element_payload(args: &Value) -> Result<Value, String> {
+    let query = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let role = args["role"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let identifier = args["identifier"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if query.is_none() && role.is_none() && identifier.is_none() {
+        return Err("find_element needs at least one of query, role, or identifier".into());
+    }
+    let auto_scroll = match args.get("auto_scroll") {
+        None | Some(Value::Null) => 0u64,
+        Some(v) => {
+            let n = v.as_u64().ok_or("find_element auto_scroll must be an integer 0..5")?;
+            if n > 5 {
+                return Err("find_element auto_scroll must be between 0 and 5".into());
+            }
+            n
+        }
+    };
+    let max_matches = match args.get("max_matches") {
+        None | Some(Value::Null) => 10u64,
+        Some(v) => {
+            let n = v.as_u64().ok_or("find_element max_matches must be an integer 1..20")?;
+            if n == 0 {
+                return Err("find_element max_matches must be >= 1".into());
+            }
+            n.clamp(1, 20)
+        }
+    };
+    let direction = match args["direction"].as_str() {
+        None => "down".to_string(),
+        Some(raw) => {
+            let d = raw.trim().to_ascii_lowercase();
+            if d == "down" || d == "up" {
+                d
+            } else {
+                return Err("find_element direction must be down or up".into());
+            }
+        }
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(q) = query { out.insert("query".into(), json!(q)); }
+    if let Some(r) = role { out.insert("role".into(), json!(r)); }
+    if let Some(id) = identifier { out.insert("identifier".into(), json!(id)); }
+    out.insert("auto_scroll".into(), json!(auto_scroll));
+    out.insert("max_matches".into(), json!(max_matches));
+    out.insert("direction".into(), json!(direction));
+    if let Some(f) = args["frame"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        out.insert("frame".into(), json!(f));
+    }
+    Ok(Value::Object(out))
+}
+
+/// Validates precision `gesture` arguments (`double_tap`, `long_press` `200..=3000` ms, `pinch` `0.25..=4.0`).
+fn compile_gesture_payload(args: &Value) -> Result<Value, String> {
+    let gesture = args["gesture"]
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .ok_or("gesture needs gesture (double_tap, long_press, or pinch)")?;
+    if !matches!(gesture.as_str(), "double_tap" | "long_press" | "pinch") {
+        return Err("gesture must be double_tap, long_press, or pinch".into());
+    }
+    let element_id = match args.get("element_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v.as_i64().ok_or("gesture element_id must be a positive integer")?;
+            if n <= 0 {
+                return Err("gesture element_id must be positive".into());
+            }
+            Some(n)
+        }
+    };
+    let target = args["target"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let coords = match (args["x"].as_i64(), args["y"].as_i64()) {
+        (Some(x), Some(y)) => Some((x, y)),
+        (Some(_), None) | (None, Some(_)) => return Err("gesture needs both x and y".into()),
+        (None, None) => None,
+    };
+    if gesture != "pinch" && element_id.is_none() && target.is_none() && coords.is_none() {
+        return Err(format!("{gesture} needs element_id, target, or x/y"));
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("gesture".into(), json!(gesture));
+    if let Some(eid) = element_id { out.insert("element_id".into(), json!(eid)); }
+    if let Some(t) = target { out.insert("target".into(), json!(t)); }
+    if let Some((x, y)) = coords {
+        out.insert("x".into(), json!(x));
+        out.insert("y".into(), json!(y));
+    }
+    if gesture == "long_press" {
+        let dur = match args.get("duration_ms") {
+            None | Some(Value::Null) => 800u64,
+            Some(v) => {
+                let d = v.as_u64().ok_or("long_press duration_ms must be an integer 200..3000")?;
+                if !(200..=3_000).contains(&d) {
+                    return Err("long_press duration_ms must be between 200 and 3000".into());
+                }
+                d
+            }
+        };
+        out.insert("duration_ms".into(), json!(dur));
+    }
+    if gesture == "pinch" {
+        let scale = match args.get("scale") {
+            None | Some(Value::Null) => 2.0f64,
+            Some(v) => {
+                let s = v.as_f64().ok_or("pinch scale must be a number 0.25..4.0")?;
+                if !s.is_finite() || !(0.25..=4.0).contains(&s) {
+                    return Err("pinch scale must be between 0.25 and 4.0".into());
+                }
+                s
+            }
+        };
+        out.insert("scale".into(), json!(scale));
+    }
+    if let Some(f) = args["frame"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        out.insert("frame".into(), json!(f));
+    }
+    Ok(Value::Object(out))
+}
+
 /// Validates and clamps `read_value` arguments (`max_chars` in `1..=65536`, default `16384`).
 fn compile_read_value_args(args: &Value) -> Result<(Option<String>, Option<(i64, i64)>, u64), String> {
     let target = args["target"]
@@ -781,6 +1227,283 @@ fn compile_open_app_args(args: &Value) -> Result<String, String> {
         return Err("open_app rejected invalid reverse-DNS bundle_id".into());
     }
     Ok(raw.to_string())
+}
+
+/// Validates strict reverse-DNS `bundle_id` for `app_state`.
+fn compile_app_state_args(args: &Value) -> Result<String, String> {
+    let raw = args["bundle_id"]
+        .as_str()
+        .ok_or("app_state needs bundle_id")?;
+    if !is_valid_reverse_dns_bundle_id(raw) {
+        return Err("app_state rejected invalid reverse-DNS bundle_id".into());
+    }
+    Ok(raw.to_string())
+}
+
+/// Fail-closed destructive alert button classifier matching Runner `Acts.isDestructiveAlertButton`.
+fn is_destructive_alert_label(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    let phrases = [
+        "sign out",
+        "log out",
+        "allow always",
+        "always allow",
+        "send money",
+        "confirm payment",
+    ];
+    if phrases.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let blocked_words = [
+        "delete",
+        "erase",
+        "reset",
+        "remove",
+        "signout",
+        "logout",
+        "pay",
+        "buy",
+        "purchase",
+        "wipe",
+        "format",
+        "destroy",
+        "permanently",
+        "revoke",
+        "deactivate",
+        "transfer",
+        "subscribe",
+    ];
+    words.iter().any(|w| blocked_words.contains(w))
+}
+
+/// Validates explicit non-destructive button label for `dismiss_alert`.
+fn compile_dismiss_alert_args(args: &Value) -> Result<String, String> {
+    let raw = args["button"]
+        .as_str()
+        .or_else(|| args["label"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("dismiss_alert needs an explicit non-empty button label")?;
+    if raw.len() > 120 {
+        return Err("dismiss_alert button label is too long".into());
+    }
+    if is_destructive_alert_label(raw) {
+        return Err(format!("destructive_alert_blocked: refusing destructive button \"{raw}\""));
+    }
+    Ok(raw.to_string())
+}
+
+/// Fail-closed sensitive control classifier matching Runner `Acts.isSensitiveControlLabel`.
+fn is_sensitive_control_label(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    let phrases = [
+        "face id",
+        "touch id",
+        "two-factor",
+        "two factor",
+        "apple pay",
+        "credit card",
+        "sign out",
+        "log out",
+    ];
+    if phrases.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let blocked = [
+        "passcode",
+        "password",
+        "erase",
+        "reset",
+        "wallet",
+        "payment",
+        "pay",
+        "2fa",
+        "privacy",
+        "location",
+        "biometric",
+        "keychain",
+        "security",
+        "autofill",
+        "bank",
+    ];
+    words.iter().any(|w| blocked.contains(w))
+}
+
+/// Validates semantic `set_control` arguments (slider `0.0..=1.0`, stepper `increment`/`decrement`,
+/// sensitive control refusal fail-closed).
+fn compile_set_control_payload(args: &Value) -> Result<Value, String> {
+    let element_id = match args.get("element_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v.as_i64().ok_or("set_control element_id must be a positive integer")?;
+            if n <= 0 {
+                return Err("set_control element_id must be positive".into());
+            }
+            Some(n)
+        }
+    };
+    let target = args["target"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if element_id.is_none() && target.is_none() {
+        return Err("set_control needs element_id or target".into());
+    }
+    if let Some(ref t) = target {
+        if is_sensitive_control_label(t) {
+            return Err(format!("sensitive_control_blocked: refusing sensitive control \"{t}\""));
+        }
+    }
+    let control_action = match args.get("control_action").or_else(|| args.get("stepper_action")) {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let a = v
+                .as_str()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .ok_or("control_action must be increment or decrement")?;
+            if a != "increment" && a != "decrement" {
+                return Err("control_action must be increment or decrement".into());
+            }
+            Some(a)
+        }
+    };
+    let val = args.get("value").filter(|v| !v.is_null());
+    if val.is_none() && control_action.is_none() {
+        return Err("set_control needs value or control_action".into());
+    }
+    if let Some(Value::Number(num)) = val {
+        let d = num.as_f64().ok_or("slider value must be finite in 0.0..1.0")?;
+        if !d.is_finite() || !(0.0..=1.0).contains(&d) {
+            return Err("slider value must be finite in 0.0..1.0".into());
+        }
+    }
+    let mut out = serde_json::Map::new();
+    if let Some(eid) = element_id { out.insert("element_id".into(), json!(eid)); }
+    if let Some(t) = target { out.insert("target".into(), json!(t)); }
+    if let Some(v) = val { out.insert("value".into(), v.clone()); }
+    if let Some(a) = control_action { out.insert("control_action".into(), json!(a)); }
+    if let Some(f) = args["frame"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        out.insert("frame".into(), json!(f));
+    }
+    Ok(Value::Object(out))
+}
+
+/// Strictly bounded hardware button allowlist matching Runner `Acts.allowedHardwareButtons`.
+/// Refuses lockout, destructive, and unknown buttons fail-closed (`unsafe_hardware_blocked`).
+fn compile_press_hardware_args(args: &Value) -> Result<String, String> {
+    let raw = args["button"]
+        .as_str()
+        .or_else(|| args["hardware_button"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("unsafe_hardware_blocked: press_hardware requires allowlisted button (volume_up, volume_down, home, app_switcher)")?;
+    let norm = raw.to_ascii_lowercase();
+    match norm.as_str() {
+        "volume_up" | "volume_down" | "home" | "app_switcher" => Ok(norm),
+        _ => Err(format!("unsafe_hardware_blocked: refusing disallowed hardware button \"{norm}\"")),
+    }
+}
+
+/// Fail-closed sensitive picker classifier matching Runner `Acts.isSensitivePickerLabel`.
+fn is_sensitive_picker_label(raw: &str) -> bool {
+    if is_sensitive_control_label(raw) {
+        return true;
+    }
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    let phrases = ["security code", "verification code", "pin code", "pass code", "card number"];
+    if phrases.iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    let words: Vec<&str> = low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let blocked = ["pin", "cvv", "cvc", "ssn", "otp", "secret", "token", "credential"];
+    words.iter().any(|w| blocked.contains(w))
+}
+
+/// Validates `set_picker` payload (non-empty value, bounded `wheel_index` `0..=8`,
+/// sensitive picker target refused fail-closed).
+fn compile_set_picker_payload(args: &Value) -> Result<Value, String> {
+    let val = args["value"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("set_picker requires a non-empty string value")?;
+    if val.len() > 160 {
+        return Err("set_picker value must be <= 160 chars".into());
+    }
+    let target = args["target"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref t) = target {
+        if is_sensitive_picker_label(t) {
+            return Err(format!("sensitive_control_blocked: refusing sensitive picker \"{t}\""));
+        }
+    }
+    let wheel_index = match args.get("wheel_index") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let idx = v.as_u64().ok_or("set_picker wheel_index must be an integer 0..8")?;
+            if idx > 8 {
+                return Err("set_picker wheel_index must be between 0 and 8".into());
+            }
+            Some(idx)
+        }
+    };
+    let element_id = match args.get("element_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let eid = v.as_i64().ok_or("set_picker element_id must be a positive integer")?;
+            if eid <= 0 {
+                return Err("set_picker element_id must be positive".into());
+            }
+            Some(eid)
+        }
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("value".into(), json!(val));
+    if let Some(idx) = wheel_index { out.insert("wheel_index".into(), json!(idx)); }
+    if let Some(eid) = element_id { out.insert("element_id".into(), json!(eid)); }
+    if let Some(t) = target { out.insert("target".into(), json!(t)); }
+    if let Some(f) = args["frame"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        out.insert("frame".into(), json!(f));
+    }
+    Ok(Value::Object(out))
+}
+
+/// Validates and clamps `list_links` `max_items` (`1..=100`, default `50`).
+fn compile_list_links_args(args: &Value) -> Result<u64, String> {
+    match args.get("max_items") {
+        None | Some(Value::Null) => Ok(50),
+        Some(v) => {
+            let n = v.as_u64().ok_or("list_links max_items must be an integer 1..100")?;
+            if n == 0 {
+                return Err("list_links max_items must be >= 1".into());
+            }
+            Ok(n.clamp(1, 100))
+        }
+    }
 }
 
 /// Validates and normalizes `form_fill` field list (`1..=12` entries).
@@ -1363,5 +2086,264 @@ mod tests {
         assert!(compile_assert_screen_args(&json!({})).is_err());
         let too_many: Vec<Value> = (0..17).map(|i| json!(format!("item-{i}"))).collect();
         assert!(compile_assert_screen_args(&json!({"must_contain": too_many})).is_err());
+    }
+
+    #[test]
+    fn open_url_and_read_table_validate_ssrf_and_preserve_single_tool() {
+        let tools = answer(&json!({"id": 19, "method": "tools/list"}), &mut Handed::default()).unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let actions = list[0]["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["open_url", "read_table"] {
+            assert!(actions.iter().any(|v| v == name), "missing action {name}");
+        }
+
+        assert_eq!(compile_open_url_args(&json!({"url": "https://example.com/docs"})).unwrap(), "https://example.com/docs");
+        assert_eq!(compile_open_url_args(&json!({"url": "shortcuts://run-shortcut?name=Morning"})).unwrap(), "shortcuts://run-shortcut?name=Morning");
+        assert_eq!(compile_open_url_args(&json!({"url": "maps://?q=Seattle"})).unwrap(), "maps://?q=Seattle");
+
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>x</h1>",
+            "tel:+15551234567",
+            "sms:+15551234567",
+            "facetime://user@example.com",
+            "mailto:test@example.com",
+            "itms-services://?action=download-manifest",
+            "http://example.com/",
+            "https://localhost/admin",
+            "https://127.0.0.1/status",
+            "https://169.254.169.254/latest/meta-data",
+            "https://0x7f000001/",
+            "https://2130706433/",
+            "https://10.0.0.1/",
+            "https://192.168.1.1/",
+            "https://[::1]/",
+            "https://[0:0:0:0:0:0:0:1]/",
+            "https://[::ffff:169.254.169.254]/",
+            "https://[::ffff:a9fe:a9fe]/",
+            "https://[fe80::1]/",
+            "https://[fc00::1]/",
+            "https://user:pass@example.com/",
+        ] {
+            assert!(compile_open_url_args(&json!({"url": bad})).is_err(), "must reject {bad}");
+        }
+
+        assert_eq!(compile_read_table_args(&json!({})).unwrap(), 50);
+        assert_eq!(compile_read_table_args(&json!({"max_rows": 500})).unwrap(), 100);
+        assert!(compile_read_table_args(&json!({"max_rows": 0})).is_err());
+    }
+
+    #[test]
+    fn batch_v2_and_focused_input_enforce_16_cap_block_recursion_and_preserve_single_tool() {
+        let tools = answer(&json!({"id": 20, "method": "tools/list"}), &mut Handed::default()).unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let actions = list[0]["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["batch", "focused_input"] {
+            assert!(actions.iter().any(|v| v == name), "missing action {name}");
+        }
+
+        let macro_steps = compile_batch_steps(&json!({
+            "steps": [
+                {"op": "tap", "target": "Long Note"},
+                {"op": "press_keys", "keys": ["select_all", "backspace"]},
+                {"op": "type", "text": "BatchOK"},
+                {"op": "read_value", "target": "Long Note"},
+                {"op": "wait_for", "mode": "appear", "text": "BatchOK", "timeout_ms": 1000},
+                {"op": "assert_screen", "must_contain": ["BatchOK"], "expected_app": "test.pilot.ClockTest"},
+                {"op": "screen_delta", "since_frame": "6708e328"},
+                {"op": "swipe", "direction": "up", "duration": 0.25},
+                {"op": "edge_back"},
+                {"op": "home"}
+            ]
+        })).unwrap();
+        assert_eq!(macro_steps.len(), 10);
+        assert_eq!(macro_steps[1]["keys"], json!(["select_all", "backspace"]));
+        assert_eq!(macro_steps[5]["must_contain"], json!(["BatchOK"]));
+
+        // Strictly reject recursive batch and > 16 steps
+        assert!(compile_batch_steps(&json!({"steps": [{"op": "batch", "steps": []}]})).is_err());
+        let seventeen: Vec<Value> = (0..17).map(|_| json!({"op": "wait", "seconds": 0.1})).collect();
+        assert!(compile_batch_steps(&json!({"steps": seventeen})).is_err());
+    }
+
+    #[test]
+    fn find_element_and_gesture_validate_bounds_and_preserve_single_tool() {
+        let tools = answer(&json!({"id": 21, "method": "tools/list"}), &mut Handed::default()).unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let actions = list[0]["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["find_element", "gesture"] {
+            assert!(actions.iter().any(|v| v == name), "missing action {name}");
+        }
+
+        let fe = compile_find_element_payload(&json!({
+            "query": "Row 25",
+            "role": "cell",
+            "auto_scroll": 5,
+            "direction": "down",
+            "max_matches": 30
+        })).unwrap();
+        assert_eq!(fe["query"], "Row 25");
+        assert_eq!(fe["role"], "cell");
+        assert_eq!(fe["auto_scroll"], 5);
+        assert_eq!(fe["max_matches"], 20);
+        assert!(compile_find_element_payload(&json!({})).is_err());
+        assert!(compile_find_element_payload(&json!({"query": "x", "auto_scroll": 6})).is_err());
+        assert!(compile_find_element_payload(&json!({"query": "x", "direction": "left"})).is_err());
+
+        let g_dt = compile_gesture_payload(&json!({"gesture": "double_tap", "element_id": 7})).unwrap();
+        assert_eq!(g_dt["gesture"], "double_tap");
+        assert_eq!(g_dt["element_id"], 7);
+        let g_lp = compile_gesture_payload(&json!({"gesture": "long_press", "x": 120, "y": 300, "duration_ms": 600})).unwrap();
+        assert_eq!(g_lp["duration_ms"], 600);
+        let g_pinch = compile_gesture_payload(&json!({"gesture": "pinch", "scale": 1.75})).unwrap();
+        assert_eq!(g_pinch["scale"], 1.75);
+
+        assert!(compile_gesture_payload(&json!({"gesture": "spin", "x": 10, "y": 10})).is_err());
+        assert!(compile_gesture_payload(&json!({"gesture": "double_tap"})).is_err());
+        assert!(compile_gesture_payload(&json!({"gesture": "long_press", "x": 10, "y": 10, "duration_ms": 100})).is_err());
+        assert!(compile_gesture_payload(&json!({"gesture": "long_press", "x": 10, "y": 10, "duration_ms": 4000})).is_err());
+        assert!(compile_gesture_payload(&json!({"gesture": "pinch", "scale": 0.1})).is_err());
+        assert!(compile_gesture_payload(&json!({"gesture": "pinch", "scale": 4.5})).is_err());
+    }
+
+    #[test]
+    fn app_state_and_safe_alert_inspector_enforce_bounds_and_preserve_single_tool() {
+        let tools = answer(&json!({"id": 22, "method": "tools/list"}), &mut Handed::default()).unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let actions = list[0]["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["app_state", "read_alerts", "dismiss_alert"] {
+            assert!(actions.iter().any(|v| v == name), "missing action {name}");
+        }
+
+        assert_eq!(compile_app_state_args(&json!({"bundle_id": "com.apple.Preferences"})).unwrap(), "com.apple.Preferences");
+        assert!(compile_app_state_args(&json!({"bundle_id": "bad bundle"})).is_err());
+        assert!(compile_app_state_args(&json!({})).is_err());
+
+        assert_eq!(compile_dismiss_alert_args(&json!({"button": "Keep Draft"})).unwrap(), "Keep Draft");
+        assert_eq!(compile_dismiss_alert_args(&json!({"button": "Cancel"})).unwrap(), "Cancel");
+        assert_eq!(compile_dismiss_alert_args(&json!({"button": "OK"})).unwrap(), "OK");
+        assert!(compile_dismiss_alert_args(&json!({})).is_err());
+        for destructive in [
+            "Delete",
+            "Delete Account",
+            "Erase All Content",
+            "Reset Settings",
+            "Remove Card",
+            "Sign Out",
+            "Pay $19.99",
+            "Buy Now",
+            "Purchase",
+            "Allow Always",
+        ] {
+            let err = compile_dismiss_alert_args(&json!({"button": destructive})).unwrap_err();
+            assert!(err.contains("destructive_alert_blocked"), "must block {destructive}: {err}");
+        }
+    }
+
+    #[test]
+    fn read_controls_and_set_control_validate_bounds_and_preserve_single_tool() {
+        let tools = answer(&json!({"id": 23, "method": "tools/list"}), &mut Handed::default()).unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let actions = list[0]["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["read_controls", "set_control"] {
+            assert!(actions.iter().any(|v| v == name), "missing action {name}");
+        }
+
+        let sw = compile_set_control_payload(&json!({"target": "Dark Mode", "value": "on"})).unwrap();
+        assert_eq!(sw["target"], "Dark Mode");
+        assert_eq!(sw["value"], "on");
+        let sl = compile_set_control_payload(&json!({"element_id": 4, "value": 0.75})).unwrap();
+        assert_eq!(sl["value"], 0.75);
+        let st = compile_set_control_payload(&json!({"target": "Retry Limit", "control_action": "increment"})).unwrap();
+        assert_eq!(st["control_action"], "increment");
+
+        assert!(compile_set_control_payload(&json!({})).is_err());
+        assert!(compile_set_control_payload(&json!({"target": "Volume", "value": 1.5})).is_err());
+        assert!(compile_set_control_payload(&json!({"target": "Volume", "value": -0.1})).is_err());
+        assert!(compile_set_control_payload(&json!({"target": "Retry Limit", "control_action": "jump"})).is_err());
+        for sensitive in [
+            "Face ID Lock",
+            "Passcode",
+            "Password AutoFill",
+            "Erase Data",
+            "Reset Network",
+            "Apple Pay Wallet",
+            "Payment Method",
+            "Two-Factor Auth",
+            "Privacy Mode",
+            "Location Services",
+            "Biometric Unlock",
+        ] {
+            let err = compile_set_control_payload(&json!({"target": sensitive, "value": "off"})).unwrap_err();
+            assert!(err.contains("sensitive_control_blocked"), "must block {sensitive}: {err}");
+        }
+    }
+
+    #[test]
+    fn device_metrics_and_press_hardware_enforce_allowlist_and_preserve_single_tool() {
+        let tools = answer(&json!({"id": 24, "method": "tools/list"}), &mut Handed::default()).unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let actions = list[0]["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["device_metrics", "press_hardware"] {
+            assert!(actions.iter().any(|v| v == name), "missing action {name}");
+        }
+
+        for ok_btn in ["volume_up", "VOLUME_DOWN", " home ", "app_switcher"] {
+            let parsed = compile_press_hardware_args(&json!({"button": ok_btn})).unwrap();
+            assert!(["volume_up", "volume_down", "home", "app_switcher"].contains(&parsed.as_str()));
+        }
+        assert!(compile_press_hardware_args(&json!({})).unwrap_err().contains("unsafe_hardware_blocked"));
+        for blocked in [
+            "power",
+            "lock",
+            "sos",
+            "siri",
+            "reboot",
+            "side",
+            "sleep",
+            "action",
+            "camera",
+            "mute",
+            "unknown_btn",
+        ] {
+            let err = compile_press_hardware_args(&json!({"button": blocked})).unwrap_err();
+            assert!(err.contains("unsafe_hardware_blocked"), "must block {blocked}: {err}");
+        }
+    }
+
+    #[test]
+    fn set_picker_and_list_links_validate_bounds_and_preserve_single_tool() {
+        let tools = answer(&json!({"id": 25, "method": "tools/list"}), &mut Handed::default()).unwrap();
+        let list = tools["result"]["tools"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        let actions = list[0]["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap();
+        for name in ["set_picker", "list_links"] {
+            assert!(actions.iter().any(|v| v == name), "missing action {name}");
+        }
+
+        let pk = compile_set_picker_payload(&json!({"value": "  Crisp ", "wheel_index": 1, "target": "Quality"})).unwrap();
+        assert_eq!(pk["value"], "Crisp");
+        assert_eq!(pk["wheel_index"], 1);
+        assert_eq!(pk["target"], "Quality");
+
+        assert!(compile_set_picker_payload(&json!({})).is_err());
+        assert!(compile_set_picker_payload(&json!({"value": "   "})).is_err());
+        assert!(compile_set_picker_payload(&json!({"value": "Fast", "wheel_index": 9})).is_err());
+        for sens in ["PIN Code", "Passcode Wheel", "CVV Code", "Security Key", "Face ID Lock", "OTP Picker"] {
+            let err = compile_set_picker_payload(&json!({"value": "1234", "target": sens})).unwrap_err();
+            assert!(err.contains("sensitive_control_blocked"), "must block {sens}: {err}");
+        }
+
+        assert_eq!(compile_list_links_args(&json!({})).unwrap(), 50);
+        assert_eq!(compile_list_links_args(&json!({"max_items": 250})).unwrap(), 100);
+        assert_eq!(compile_list_links_args(&json!({"max_items": 12})).unwrap(), 12);
+        assert!(compile_list_links_args(&json!({"max_items": 0})).is_err());
     }
 }

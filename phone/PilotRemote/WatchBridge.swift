@@ -76,6 +76,23 @@ final class WatchBridge: NSObject, WCSessionDelegate {
         if let drLabel = info["duplex_rail_label"] as? String, !drLabel.isEmpty { ctx["duplex_rail_label"] = drLabel }
         if let drPal = info["duplex_rail_palette"] as? String, !drPal.isEmpty { ctx["duplex_rail_palette"] = drPal }
         if let drHeld = info["duplex_rail_held"] as? Bool { ctx["duplex_rail_held"] = drHeld }
+        if let gBadge = info["growth_badge"] as? String, !gBadge.isEmpty { ctx["growth_badge"] = gBadge }
+        if let gPct = info["growth_savings_pct"] as? Int { ctx["growth_savings_pct"] = gPct }
+        if let gPal = info["growth_palette"] as? String, !gPal.isEmpty { ctx["growth_palette"] = gPal }
+        if let pBadge = info["privacy_drawer_badge"] as? String, !pBadge.isEmpty { ctx["privacy_drawer_badge"] = pBadge }
+        if let pZero = info["privacy_zero_retention"] as? Bool { ctx["privacy_zero_retention"] = pZero }
+        if let pPal = info["privacy_palette"] as? String, !pPal.isEmpty { ctx["privacy_palette"] = pPal }
+        if let mBadge = info["model_switcher_badge"] as? String, !mBadge.isEmpty { ctx["model_switcher_badge"] = mBadge }
+        if let mEffort = info["model_effort_tier"] as? String, !mEffort.isEmpty { ctx["model_effort_tier"] = mEffort }
+        if let mPal = info["model_switcher_palette"] as? String, !mPal.isEmpty { ctx["model_switcher_palette"] = mPal }
+        if let sBadge = info["stream_health_badge"] as? String, !sBadge.isEmpty { ctx["stream_health_badge"] = sBadge }
+        if let sQual = info["stream_quality_tier"] as? String, !sQual.isEmpty { ctx["stream_quality_tier"] = sQual }
+        if let sPaused = info["stream_paused"] as? Bool { ctx["stream_paused"] = sPaused }
+        if let sPal = info["stream_palette"] as? String, !sPal.isEmpty { ctx["stream_palette"] = sPal }
+        if let tBadge = info["timeline_badge"] as? String, !tBadge.isEmpty { ctx["timeline_badge"] = tBadge }
+        if let tBlock = info["timeline_blocked_id"] as? String { ctx["timeline_blocked_id"] = tBlock }
+        if let tCommit = info["timeline_blocked_committing"] as? Bool { ctx["timeline_blocked_committing"] = tCommit }
+        if let tPal = info["timeline_palette"] as? String, !tPal.isEmpty { ctx["timeline_palette"] = tPal }
         try? WCSession.default.updateApplicationContext(ctx)
     }
 
@@ -107,6 +124,111 @@ final class WatchBridge: NSObject, WCSessionDelegate {
                     if let remote = self.remoteSession, remote.online {
                         remote.reconnectFleetPeer(nodeID)
                         replyHandler(["note": "Reconnecting \(nodeID)..."])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if message["privacy_wipe"] != nil {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        remote.wipePrivacySession()
+                        replyHandler(["note": "Session wiped"])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if let zr = message["toggle_zero_retention"] as? Bool {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        remote.toggleZeroRetention(zr)
+                        replyHandler(["note": zr ? "Zero-Retention on" : "Zero-Retention off"])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if let routeID = message["select_model_route"] as? String {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        remote.selectModelRoute(routeID)
+                        replyHandler(["note": "Model switched"])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if let tier = message["set_effort_tier"] as? String {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        remote.setEffortTier(tier)
+                        replyHandler(["note": "Effort: \(tier)"])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if let qual = message["set_stream_quality"] as? String {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        remote.setStreamQuality(qual)
+                        replyHandler(["note": "Quality: \(qual)"])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if let pauseScreen = message["pause_screen_stream"] as? Bool {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        remote.toggleScreenStreamPaused(pauseScreen)
+                        replyHandler(["note": pauseScreen ? "Screen paused" : "Screen resumed"])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if let stepID = message["retry_last_step"] as? String {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        remote.retryBlockedStepByID(stepID)
+                        replyHandler(["note": "Retry sent"])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if let stepID = message["skip_blocked_step"] as? String {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        remote.skipBlockedStep(stepID)
+                        replyHandler(["note": "Skipped step"])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if let approve = message["approve_commit_gate"] as? [String: Any],
+                      let gateID = approve["gate_id"] as? String,
+                      let holdMs = (approve["hold_ms"] as? NSNumber)?.intValue {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        if holdMs >= CommitGatePreviewArbiter.minHoldMs {
+                            remote.approveCommitGate(gateID: gateID, heldMs: holdMs)
+                            replyHandler(["note": "Confirmed step"])
+                        } else {
+                            replyHandler(["note": "Hold longer to confirm"])
+                        }
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if let gateID = message["deny_commit_gate"] as? String {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        remote.denyCommitGate(gateID: gateID)
+                        replyHandler(["note": "Canceled step"])
+                    } else {
+                        replyHandler(["note": "Open Pilot Remote on your iPhone"])
+                    }
+                }
+            } else if let localFirst = message["set_local_first_mode"] as? Bool {
+                Task { @MainActor in
+                    if let remote = self.remoteSession, remote.online {
+                        remote.toggleLocalFirstMode(localFirst)
+                        replyHandler(["note": localFirst ? "Local First on" : "Cloud helper on"])
                     } else {
                         replyHandler(["note": "Open Pilot Remote on your iPhone"])
                     }

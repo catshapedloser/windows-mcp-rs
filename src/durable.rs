@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileStamp {
@@ -231,6 +232,13 @@ fn default_idem_status() -> String {
     "ok".into()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePreSig {
+    pub existed: bool,
+    pub len: u64,
+    pub sha256: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IdempotencyEntry {
     pub key: String,
@@ -242,6 +250,79 @@ pub struct IdempotencyEntry {
     pub status: String, // "in_flight" | "ok"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_file_sig: Option<FilePreSig>,
+}
+
+const PRE_SIG_FULL_HASH_LIMIT: u64 = 64 * 1024 * 1024;
+const PRE_SIG_EDGE_BYTES: usize = 64 * 1024;
+
+pub fn snapshot_file_sig(path: &Path) -> FilePreSig {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return FilePreSig {
+            existed: false,
+            len: 0,
+            sha256: String::new(),
+        };
+    };
+    let len = meta.len();
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return FilePreSig {
+            existed: true,
+            len,
+            sha256: String::new(),
+        };
+    };
+    let mut hasher = Sha256::new();
+    if len <= PRE_SIG_FULL_HASH_LIMIT {
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => hasher.update(&buf[..n]),
+                Err(_) => {
+                    return FilePreSig {
+                        existed: true,
+                        len,
+                        sha256: String::new(),
+                    };
+                }
+            }
+        }
+    } else {
+        hasher.update(len.to_le_bytes());
+        let mut edge = vec![0u8; PRE_SIG_EDGE_BYTES];
+        if let Ok(n) = f.read(&mut edge) {
+            hasher.update(&edge[..n]);
+        }
+        if f.seek(SeekFrom::End(-(PRE_SIG_EDGE_BYTES as i64))).is_ok() {
+            if let Ok(n) = f.read(&mut edge) {
+                hasher.update(&edge[..n]);
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    FilePreSig {
+        existed: true,
+        len,
+        sha256: hex,
+    }
+}
+
+fn file_materialized_after_intent(path: &Path, pre: Option<&FilePreSig>) -> bool {
+    match pre {
+        Some(p) if p.existed => {
+            let cur = snapshot_file_sig(path);
+            cur.existed && (cur.len != p.len || cur.sha256 != p.sha256)
+        }
+        _ => path.exists(),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -491,6 +572,7 @@ pub fn begin_idempotency_intent(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let pre_file_sig = ef_owned.as_deref().map(|p| snapshot_file_sig(Path::new(p)));
     let entry = IdempotencyEntry {
         key: key_owned.clone(),
         task_id: task_id.map(|s| s.to_string()),
@@ -499,6 +581,7 @@ pub fn begin_idempotency_intent(
         summary: "in_flight_wal_intent".into(),
         status: "in_flight".into(),
         expect_file: ef_owned,
+        pre_file_sig,
     };
     idempotency_cache().mutate_and_swap(
         &path,
@@ -556,6 +639,7 @@ pub fn record_idempotency_with_file(
         summary: crate::util::truncate_chars(summary, 180),
         status: "ok".into(),
         expect_file: ef_owned,
+        pre_file_sig: None,
     };
     idempotency_cache().mutate_and_swap(
         &path,
@@ -622,7 +706,7 @@ pub fn evaluate_and_reconcile_idempotency(
                 .filter(|s| !s.is_empty())
         });
     if let Some(ef) = resolved_ef {
-        if Path::new(ef).exists() {
+        if file_materialized_after_intent(Path::new(ef), prev.pre_file_sig.as_ref()) {
             let summary = format!("reconciled post-crash via expect_file ({ef})");
             let _ = record_idempotency_with_file(
                 cfg_dir,
@@ -663,7 +747,9 @@ pub fn clear_idempotency_if_inflight(
             let should_remove = match map.get(key) {
                 Some(e) if e.status == "in_flight" => {
                     let ef = step_ef_owned.as_deref().or(e.expect_file.as_deref());
-                    !ef.is_some_and(|p| Path::new(p).exists())
+                    !ef.is_some_and(|p| {
+                        file_materialized_after_intent(Path::new(p), e.pre_file_sig.as_ref())
+                    })
                 }
                 _ => false,
             };
@@ -903,6 +989,64 @@ mod durable_cache_tests {
         std::fs::write(idempotency_file(&td), legacy).unwrap();
         let d4 = evaluate_and_reconcile_idempotency(&td, "k_legacy", None);
         assert!(matches!(d4, IdempotencyDecision::SkipCompleted(_)));
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_v090_overwrite_in_place_wal_pre_file_sig() {
+        let td = std::env::temp_dir().join(format!(
+            "wmcp_durable_overwrite_{}",
+            crate::util::rand_token(8)
+        ));
+        std::fs::create_dir_all(&td).unwrap();
+
+        // Pre-existing file before step executes.
+        let target = td.join("config.txt");
+        std::fs::write(&target, "old_content").unwrap();
+        let target_s = target.to_string_lossy().to_string();
+
+        // 1) Crash BEFORE overwrite mutates existing file -> MUST Proceed (never falsely skip!)
+        begin_idempotency_intent(&td, "k_ow_pre", Some("g6_ow"), "FileSystem", Some(&target_s))
+            .unwrap();
+        let intent = check_idempotency(&td, "k_ow_pre").unwrap();
+        assert_eq!(intent.status, "in_flight");
+        let pre_sig = intent.pre_file_sig.as_ref().expect("pre_file_sig captured");
+        assert!(pre_sig.existed);
+        assert_eq!(pre_sig.len, 11);
+        assert_eq!(pre_sig.sha256.len(), 64);
+
+        let d_pre = evaluate_and_reconcile_idempotency(&td, "k_ow_pre", Some(&target_s));
+        assert!(
+            matches!(d_pre, IdempotencyDecision::Proceed),
+            "crash before overwrite on existing file must Proceed, got {d_pre:?}"
+        );
+
+        // Clean error while unchanged clears in_flight so retry can proceed cleanly.
+        assert!(clear_idempotency_if_inflight(&td, "k_ow_pre", Some(&target_s)).unwrap());
+        assert!(check_idempotency(&td, "k_ow_pre").is_none());
+
+        // 2) Crash AFTER equal-length overwrite mutates existing file -> MUST SkipReconciled!
+        begin_idempotency_intent(
+            &td,
+            "k_ow_post",
+            Some("g6_ow"),
+            "FileSystem",
+            Some(&target_s),
+        )
+        .unwrap();
+        std::fs::write(&target, "NEW_CONTENT").unwrap(); // exact same length (11 bytes), different SHA-256!
+
+        // Clean error after mutation already landed must NOT clear in_flight.
+        assert!(!clear_idempotency_if_inflight(&td, "k_ow_post", Some(&target_s)).unwrap());
+
+        let d_post = evaluate_and_reconcile_idempotency(&td, "k_ow_post", Some(&target_s));
+        assert!(
+            matches!(d_post, IdempotencyDecision::SkipReconciled(_)),
+            "crash after equal-length overwrite must SkipReconciled, got {d_post:?}"
+        );
+        let after = check_idempotency(&td, "k_ow_post").unwrap();
+        assert_eq!(after.status, "ok");
 
         let _ = std::fs::remove_dir_all(&td);
     }
