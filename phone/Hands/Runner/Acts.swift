@@ -856,10 +856,19 @@ final class Acts {
                 done.append(label)
                 completed += 1
                 let mid: View
+                let nextOp = index + 1 < steps.count
+                    ? (steps[index + 1]["op"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    : ""
+                let driftChecked = ["type", "scroll", "wait", "press_keys"].contains(op)
                 if !sameAsBefore && op != "wait" && index + 1 < steps.count {
-                    still(within: 0.45, every: 0.05)
-                    mid = try screen.read()
-                    screen.keep(mid)
+                    if nextOp == "wait_for" && !driftChecked {
+                        // Next step immediately polls for the expected transition; skip redundant pre-wait settle/read.
+                        mid = preView
+                    } else {
+                        still(within: 0.45, every: 0.05)
+                        mid = try screen.read()
+                        screen.keep(mid)
+                    }
                 } else {
                     mid = try screen.justRead() ?? screen.read()
                 }
@@ -2060,7 +2069,17 @@ final class Acts {
             }
         }
         let acted = Date()
-        let after = try (failed != nil || stopRequested() ? (screen.justRead() ?? screen.read()) : settled(since: acted, before: initial))
+        let after: View
+        if failed != nil || stopRequested() {
+            after = try screen.justRead() ?? screen.read()
+        } else if let recent = screen.justRead(),
+                  recent.lines != initial.lines || recent.bundle != initial.bundle {
+            // `system("back")` already proved the screen transition via `attempt(..., proof:)`.
+            still(within: 0.35, every: 0.05)
+            after = try screen.read()
+        } else {
+            after = try settled(since: acted, before: initial)
+        }
         screen.keep(after)
         screen.deliver(after)
         let changed = after.frameID != beforeFrame || after.bundle != initial.bundle || after.lines != initial.lines
@@ -3389,15 +3408,16 @@ final class Acts {
         let safeTitle = String(Self.redactClipboardSecrets(rawTitle).text.prefix(120))
         let safeMessage = String(Self.redactClipboardSecrets(rawMessage).text.prefix(320))
         let isSystemPerm = found.source == "springboard"
-            && Risk.permission([rawTitle, rawMessage].filter { !$0.isEmpty }) != nil
+            && Risk.permission([rawTitle, rawMessage].filter { !$0.isEmpty } + view.openings) != nil
 
         var buttons: [[String: Any]] = []
         var anyDestructive = false
         for btn in alertEl.buttons.allElementsBoundByIndex.prefix(12) {
             let lbl = btn.label.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !lbl.isEmpty else { continue }
-            let permAllow = isSystemPerm && lbl.lowercased().contains("allow")
-            let destructive = Self.isDestructiveAlertButton(lbl) || permAllow
+            // System TCC/Notification permission prompts belong exclusively to the device owner,
+            // including iOS 27 dialogs whose grant button is labeled "Continue" instead of "Allow".
+            let destructive = Self.isDestructiveAlertButton(lbl) || isSystemPerm
             if destructive { anyDestructive = true }
             buttons.append([
                 "label": String(lbl.prefix(80)),
@@ -3509,9 +3529,12 @@ final class Acts {
         }
 
         let matchedLabel = matched.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let permTexts = [alertEl.label]
+            + alertEl.staticTexts.allElementsBoundByIndex.prefix(4).map(\.label)
+            + initial.openings
         let isSystemPerm = found.source == "springboard"
-            && Risk.permission([alertEl.label]) != nil
-        if Self.isDestructiveAlertButton(matchedLabel) || (isSystemPerm && matchedLabel.lowercased().contains("allow")) {
+            && Risk.permission(permTexts.filter { !$0.isEmpty }) != nil
+        if Self.isDestructiveAlertButton(matchedLabel) || isSystemPerm {
             return [
                 "ok": false,
                 "dismissed": false,
@@ -3520,7 +3543,7 @@ final class Acts {
                 "stopped_reason": "destructive_alert_blocked",
                 "frame": beforeFrame,
                 "frame_id": beforeFrame,
-                "failed": "dismiss_alert refused destructive or permission-granting button \"\(matchedLabel.prefix(40))\"",
+                "failed": "dismiss_alert refused destructive or system permission button \"\(matchedLabel.prefix(40))\"",
                 "ms": ms(start, Date()),
             ]
         }
@@ -3680,6 +3703,12 @@ final class Acts {
             guard let normKind = Self.normalizedControlKind(el.kind) else { continue }
             let enabled = !el.line.contains("[disabled]")
             let safeLabel = String(Self.redactClipboardSecrets(el.name).text.prefix(120))
+            // Skip phantom unlabeled recycled switches clipped behind the top navigation bar
+            // in Apple Settings / UICollectionView (e.g., rect [0, 82, 63, 28], empty label/id).
+            if safeLabel.isEmpty && el.identifier.isEmpty
+                && el.frame.minX <= 1 && el.frame.maxY <= 115 && el.frame.width <= 80 {
+                continue
+            }
             let sensitive = el.secure || Self.isSensitiveControlLabel(el.name) || Self.isSensitiveControlLabel(el.identifier)
             if sensitive { sensitiveCount += 1 }
             var valStr = el.secure ? "[masked]" : String(Self.redactClipboardSecrets(el.value).text.prefix(120))

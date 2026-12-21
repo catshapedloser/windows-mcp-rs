@@ -71,7 +71,7 @@ mod look;
 mod ocr;
 #[cfg(windows)]
 mod overlay;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "overlay-demo"))]
 mod overlay_demo;
 #[cfg(windows)]
 mod tools_win;
@@ -126,6 +126,17 @@ fn main() {
         );
     }
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("--zero-gap-check") {
+        let rep = pilot::zero_gap::run_zero_gap_selfcheck();
+        println!(
+            "{}",
+            serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into())
+        );
+        if rep["ok"].as_bool() != Some(true) {
+            std::process::exit(1);
+        }
+        return;
+    }
     if argv.get(1).map(String::as_str) == Some("--local-models") {
         let pin = argv.get(2).map(String::as_str);
         let inv = pilot::local_models::collect_live_local_inventory(pin);
@@ -568,7 +579,7 @@ fn main() {
     if argv.get(1).map(|s| s.as_str()) == Some("--vision-ocr-worker") {
         std::process::exit(crate::mac::look::run_vision_ocr_worker_stdio());
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "overlay-demo"))]
     if argv.iter().any(|a| a == "--overlay-demo") {
         let arg_after = |k: &str| argv.windows(2).find(|w| w[0] == k).map(|w| w[1].clone());
         let secs = arg_after("--overlay-demo-secs").and_then(|s| s.parse::<u64>().ok()).unwrap_or(26);
@@ -576,7 +587,7 @@ fn main() {
         overlay_demo::run_demo(secs, &theme);
         return;
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "overlay-demo"))]
     if let Some(dir) = argv.windows(2).find(|w| w[0] == "--overlay-dump-png").map(|w| w[1].clone()) {
         overlay_demo::dump_png(std::path::Path::new(&dir));
         return;
@@ -900,6 +911,12 @@ async fn serve(mut cfg: config::Config, front: Front) {
     let listener = raw_listener.tap_io(|tcp_stream| {
         let _ = tcp_stream.set_nodelay(true);
     });
+    #[cfg(target_os = "macos")]
+    {
+        // Warm the CoreGraphics WindowServer Mach connection once before serving traffic so
+        // the very first Batch focus-hijack fence check runs in sub-millisecond time.
+        let _ = crate::mac::sys::frontmost_app_name_cg();
+    }
     eprintln!(
         "{} listening on http://{bound_addr}/mcp (public: {})",
         if cfg!(windows) { "windows-mcp-rs".to_string() } else { format!("mac-mcp-rs {}", env!("CARGO_PKG_VERSION")) },

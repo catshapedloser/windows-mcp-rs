@@ -83,8 +83,12 @@ pub(crate) mod goal_compactor;
 pub(crate) mod goal_recipes;
 pub(crate) mod goal_store;
 pub(crate) mod ground_cache;
+pub mod guard_target;
 #[path = "local/gbnf_ax_delta.rs"]
 pub(crate) mod local_gbnf_ax_delta;
+#[path = "local/kv_compact.rs"]
+pub(crate) mod local_kv_compact;
+pub(crate) mod zero_gap;
 pub(crate) mod partial_binder;
 pub(crate) mod prewarm_cache;
 pub(crate) mod speculative_probe;

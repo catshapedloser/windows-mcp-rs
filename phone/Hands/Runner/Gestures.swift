@@ -45,11 +45,17 @@ extension Acts {
                 }
             }
         }
-        // Unfolded in landscape the status items stack down the top right corner, below that band,
-        // and the dots under the Wi-Fi ring never stop moving: any touch would look answered.
+        // On folding phones (iPhone Duo), the status clock and animated Wi-Fi signal ring
+        // with pulsing dots sit in the right-edge corner below the 7% top status band in
+        // both folded portrait and unfolded landscape. Mask that cluster so pulsing dots
+        // never defeat `still()` or falsely trigger `changed(since:)`.
         if image.size.width > image.size.height {
-            for y in 0..<(height * 16 / 100) {
-                for x in (width * 90 / 100)..<width { grey[y * width + x] = 0 }
+            for y in 0..<(height * 20 / 100) {
+                for x in (width * 88 / 100)..<width { grey[y * width + x] = 0 }
+            }
+        } else if screen.last?.folds == true || XCUIScreen.screens.count > 1 {
+            for y in 0..<(height * 24 / 100) {
+                for x in (width * 82 / 100)..<width { grey[y * width + x] = 0 }
             }
         }
         return Array(grey.dropFirst(width * (height * 7 / 100)))

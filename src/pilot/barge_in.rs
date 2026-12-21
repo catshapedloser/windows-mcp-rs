@@ -45,6 +45,90 @@ pub enum BargeInDecision {
     },
 }
 
+/// Mid-action voice/text steering directive (cherry-picked from interrupt-grammar invariants
+/// for Track C live curveball preemption without discarding safe prior progress).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BargeInDirective {
+    /// Immediate full stop / cancel all pending actions (`0 ms` abort fence).
+    HardStop { reason: String },
+    /// Surgical mid-action target redirect (e.g., `"wait, cancel and click Submit instead"`).
+    SlotPatch { new_target: String },
+    /// Already-committed / locked step cannot be silently patched; halt fail-closed.
+    LockedSlotRefused { reason: &'static str },
+    /// Ordinary utterance with no preemption directive.
+    KeepGoing,
+}
+
+/// Parses a live mid-action human interruption into `HardStop`, `SlotPatch`, or `KeepGoing`.
+pub fn parse_barge_in_directive(raw_transcript: &str) -> BargeInDirective {
+    let trimmed = raw_transcript.trim();
+    if trimmed.is_empty() {
+        return BargeInDirective::KeepGoing;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    // Surgical target redirect phrases ("wait, cancel and click X", "no, click X instead", "actually click X")
+    for pivot in [
+        "and click ",
+        "click ",
+        "instead click ",
+        "actually use ",
+        "actually open ",
+        "use ",
+    ] {
+        if let Some(pos) = low.find(pivot) {
+            let prefix = low[..pos].trim();
+            let has_steer_prefix = prefix.is_empty()
+                || ["wait", "no", "cancel", "actually", "stop", "hold"]
+                    .iter()
+                    .any(|w| prefix.contains(w));
+            if has_steer_prefix {
+                let raw_target = trimmed[pos + pivot.len()..]
+                    .trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | ',' | '"' | '\''));
+                let cleaned = raw_target
+                    .strip_suffix(" instead")
+                    .or_else(|| raw_target.strip_suffix(" INSTEAD"))
+                    .unwrap_or(raw_target)
+                    .trim();
+                if !cleaned.is_empty() && cleaned.len() <= 120 {
+                    return BargeInDirective::SlotPatch {
+                        new_target: cleaned.to_string(),
+                    };
+                }
+            }
+        }
+    }
+    let toks = norm_tokens(trimmed);
+    let joined = toks.join(" ");
+    if toks.first().is_some_and(|w| {
+        matches!(
+            w.as_str(),
+            "stop" | "abort" | "cancel" | "halt" | "freeze" | "pause"
+        )
+    }) || joined == "never mind"
+        || joined == "scratch that"
+        || joined.starts_with("stop ")
+        || joined.starts_with("cancel ")
+    {
+        return BargeInDirective::HardStop { reason: joined };
+    }
+    BargeInDirective::KeepGoing
+}
+
+/// Enforces locked-slot immutability: already-committed steps cannot be retroactively patched.
+pub fn resolve_barge_in_against_slot(
+    raw_transcript: &str,
+    slot_already_committed: bool,
+) -> BargeInDirective {
+    match parse_barge_in_directive(raw_transcript) {
+        BargeInDirective::SlotPatch { .. } if slot_already_committed => {
+            BargeInDirective::LockedSlotRefused {
+                reason: "slot_already_committed_cannot_patch",
+            }
+        }
+        other => other,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct SpokenSegment {
     tokens: Vec<String>,
@@ -247,5 +331,23 @@ mod tests {
                 command: "stop open safari".into()
             }
         );
+
+        // Track C mid-action directive parsing & locked-slot immutability
+        assert_eq!(
+            resolve_barge_in_against_slot("wait, cancel and click Export PDF instead", false),
+            BargeInDirective::SlotPatch {
+                new_target: "Export PDF".into()
+            }
+        );
+        assert_eq!(
+            resolve_barge_in_against_slot("wait, cancel and click Export PDF", true),
+            BargeInDirective::LockedSlotRefused {
+                reason: "slot_already_committed_cannot_patch"
+            }
+        );
+        assert!(matches!(
+            resolve_barge_in_against_slot("stop right now", false),
+            BargeInDirective::HardStop { .. }
+        ));
     }
 }

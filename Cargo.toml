@@ -4,6 +4,12 @@ version = "0.90.0"
 edition = "2021"
 description = "Native Rust Windows/macOS/Linux desktop MCP server (windows-mcp compatible) for Gemini"
 
+[features]
+default = []
+experimental-ideas = []
+interact-lab = []
+overlay-demo = []
+
 [build-dependencies]
 cc = "1"
 

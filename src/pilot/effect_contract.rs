@@ -28,6 +28,8 @@ pub enum SemanticWitness {
     UrlDomainObserved(String),
     FileStatChanged,
     ClipboardSeqChanged,
+    /// Unexpected modal/dialog appeared and ate the click (cherry-picked from lie-detector invariant).
+    UnexpectedModalAppeared { title: String },
     Unavailable,
 }
 
@@ -149,6 +151,9 @@ pub fn verify_effect(
             }
             SemanticWitness::DomUnchanged => ContractVerdict::Contradicted {
                 reason: "dom_unchanged_after_click",
+            },
+            SemanticWitness::UnexpectedModalAppeared { .. } => ContractVerdict::Contradicted {
+                reason: "click_eaten_by_unexpected_modal",
             },
             SemanticWitness::Unavailable => {
                 if vis_ok {

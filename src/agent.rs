@@ -5426,6 +5426,42 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
             let step_ef_resolved =
                 infer_step_expect_file(step, tool, Some(&step_args)).or(step_ef);
 
+            // Live Zero-Gap 3-Lane HCU classification + guard_target intent check + focus-hijack fence.
+            let step_user_intent = step
+                .get("user_intent")
+                .or_else(|| a.get("user_intent"))
+                .and_then(|v| v.as_str());
+            let step_expected_app = step
+                .get("expected_app")
+                .or_else(|| a.get("expected_app"))
+                .and_then(|v| v.as_str());
+            let step_is_bg = step_args
+                .get("background")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || step_args.get("window_handle").is_some();
+            let live_front_for_fence = if step_expected_app.is_some() && !step_is_bg {
+                current_frontmost_app_uncached_opt()
+            } else {
+                None
+            };
+            if let Err(fence_err) = crate::pilot::zero_gap::pre_step_batch_gate(
+                tool,
+                &step_args,
+                step_user_intent,
+                step_expected_app,
+                live_front_for_fence.as_deref(),
+                step_is_bg,
+            ) {
+                lines.push(format!("[{}] FAIL {tool} (0ms): {fence_err}", idx + 1));
+                failed = true;
+                if on_err == "stop" {
+                    break;
+                }
+                idx += 1;
+                continue;
+            }
+
             // Persist write-ahead `in_flight` idempotency intent with fsync BEFORE executing
             // any side effect so an ungraceful OS SIGKILL mid-step can NEVER cause duplicates.
             if let Some(ref ik) = idem_key {
@@ -6143,6 +6179,23 @@ pub(crate) fn current_frontmost_app_opt() -> Option<String> {
         *g = Some((Instant::now(), fresh.clone()));
     }
     fresh
+}
+
+/// Uncached tri-OS frontmost app lookup for Zero-Gap focus-hijack fences (`v0.91.0`).
+pub(crate) fn current_frontmost_app_uncached_opt() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::sys::frontmost_app_name_cg()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::desktop::foreground_process_stem()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let s = crate::linux::tools::active_window_app_name();
+        if s.is_empty() { None } else { Some(s) }
+    }
 }
 
 /// `[W35-03]` Lightweight tri-OS active window title getter for zero-token `watch_trigger(expect_window_title=...)`.

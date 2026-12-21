@@ -1721,6 +1721,7 @@ pub async fn diagnostics(
             "fleet_auto_heal": fleet_auto_heal_status,
             "deploy_freshness": deploy_freshness_status,
             "speculative_probe": speculative_probe_status,
+            "zero_gap": crate::pilot::zero_gap::zero_gap_status_json(),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,

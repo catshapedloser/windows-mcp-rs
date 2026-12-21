@@ -42,6 +42,22 @@ impl SafetyGateMode {
     }
 }
 
+/// Live pre-action target-intent contradiction guard (`guard_target::mismatch`).
+/// Rejects clicks whose control label directly contradicts the active user request
+/// (e.g., request `"close without saving"` against control `"Save"`, or `"don't delete"`
+/// against `"Delete"`). Returns `Ok(())` when aligned, unrelated, or ambiguous.
+pub fn check_target_intent_mismatch(
+    user_request: &str,
+    control_label: &str,
+) -> Result<(), String> {
+    if let Some(reason) = crate::pilot::guard_target::mismatch(user_request, control_label) {
+        return Err(format!(
+            "[SAFETY GATE TARGET MISMATCH] Refused control '{control_label}': {reason}"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SafetyGateOverlayInfo {
     pub id: u64,
@@ -1809,6 +1825,12 @@ mod tests {
         h2.join().unwrap();
         assert!(res2.is_err());
         assert!(res2.unwrap_err().contains("SAFETY GATE CANCELLED"));
+
+        // Live guard_target contradiction check ("close without saving" vs "Save")
+        let mm = check_target_intent_mismatch("close without saving", "Save").unwrap_err();
+        assert!(mm.contains("SAFETY GATE TARGET MISMATCH"), "{mm}");
+        assert!(check_target_intent_mismatch("close without saving", "Don't Save").is_ok());
+        assert!(check_target_intent_mismatch("no wait, save it", "Save").is_ok());
     }
 
     #[test]

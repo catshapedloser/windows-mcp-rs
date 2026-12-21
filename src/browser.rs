@@ -4683,9 +4683,19 @@ pub(crate) fn build_wait_for_js(selector: &str, text: &str, timeout_ms: u64) -> 
 }
 
 fn is_local_devtools_ws(ws: &str) -> bool {
-    ws.starts_with("ws://127.0.0.1:")
-        || ws.starts_with("ws://localhost:")
-        || ws.starts_with("ws://[::1]:")
+    let Ok(parsed) = url::Url::parse(ws) else {
+        return false;
+    };
+    if parsed.scheme() != "ws" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if parsed.port().is_none() {
+        return false;
+    }
+    matches!(
+        parsed.host_str(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
 }
 
 /// Preserves scheme/host/path punctuation required by Chrome `/json/new?{url}` while
@@ -5688,7 +5698,16 @@ Footer: Terms | Privacy | Status | Docs | Copyright 2026";
         assert_eq!(find_devtools_browser_ws(bad_port), None);
         bad_srv.join().unwrap();
 
-        // 3) /json/new fallback URL sanitization keeps scheme/host intact and strips CRLF injection
+        // 3) url::Url::parse belt-and-suspenders SSRF bypass checks
+        assert!(is_local_devtools_ws("ws://127.0.0.1:9223/devtools/browser/ok"));
+        assert!(is_local_devtools_ws("ws://localhost:9223/devtools/browser/ok"));
+        assert!(is_local_devtools_ws("ws://[::1]:9223/devtools/browser/ok"));
+        assert!(!is_local_devtools_ws("ws://127.0.0.1@evil.example:9223/devtools/browser/bad"));
+        assert!(!is_local_devtools_ws("ws://127.0.0.1.evil.example:9223/devtools/browser/bad"));
+        assert!(!is_local_devtools_ws("wss://127.0.0.1:9223/devtools/browser/bad"));
+        assert!(!is_local_devtools_ws("ws://127.0.0.1/devtools/browser/noport"));
+
+        // 4) /json/new fallback URL sanitization keeps scheme/host intact and strips CRLF injection
         assert_eq!(
             sanitize_cdp_new_url("http://127.0.0.1:8197/form?a=1&b=two words\r\nX-Injected: 1"),
             "http://127.0.0.1:8197/form?a=1&b=two%20words"

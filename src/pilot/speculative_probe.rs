@@ -228,6 +228,17 @@ impl SpeculativeProbeTree {
         wiped
     }
 
+    /// Atomic mid-sentence pivot: wipes all speculative read-only branches, bumps generation,
+    /// and returns `(wiped_branches, new_generation_id)` with 0 possible side-effect leaks.
+    pub fn pivot_and_discard_all(&mut self) -> (usize, u64) {
+        let wiped = self.panic_wipe();
+        (wiped, self.generation_id)
+    }
+
+    pub fn rejected_mutating_or_unsafe(&self) -> u64 {
+        self.rejected_mutating_or_unsafe
+    }
+
     /// Plans up to `MAX_PARALLEL_PROBES` (4) strictly read-only speculative branches,
     /// deduplicating identical probes across rapid ASR partial revisions.
     pub fn plan_fanout(

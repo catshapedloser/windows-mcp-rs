@@ -373,13 +373,19 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
     #[cfg(not(unix))]
     let folder_report=false;
     // Looks at the screen before the action when the caller said what to expect.
-    // No single window to watch there, so the whole screen is.
+    // Skip pre-action capture when guardrail or Batch step-0 Zero-Gap fence already aborts.
+    let skip_begin_for_abort = guardrail_err.is_some()
+        || (name == "Batch"
+            && crate::pilot::zero_gap::batch_step0_will_abort(
+                &effective_args,
+                crate::agent::current_frontmost_app_uncached_opt().as_deref(),
+            ));
     #[cfg(not(target_os="macos"))]
-    let acts=presentation==Presentation::Standalone && matches!(name,"Click"|"Type"|"Scroll"|"Move"|"Shortcut"|"App"|"MultiEdit"|"MultiSelect"|"Batch");
+    let acts=presentation==Presentation::Standalone && !skip_begin_for_abort && matches!(name,"Click"|"Type"|"Scroll"|"Move"|"Shortcut"|"App"|"MultiEdit"|"MultiSelect"|"Batch");
     #[cfg(not(target_os="macos"))]
     if acts {crate::reel::screen::begin().await;}
     #[cfg(target_os="macos")]
-    let wish=if presentation==Presentation::Standalone {crate::live_view::begin(st,name,&effective_args,asked).await} else {None};
+    let wish=if presentation==Presentation::Standalone && !skip_begin_for_abort {crate::live_view::begin(st,name,&effective_args,asked).await} else {None};
     let res = if let Some(err) = guardrail_err {
         Err(err)
     } else if folder_report {
@@ -536,6 +542,18 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
     #[cfg(target_os="macos")]
     let now=match wish {
         Some(wish) if matches!(&res,Ok(Out::Text(done)) if wish.nothing_to_see(done))=>None,
+        // Instant pre-execution Zero-Gap / SafetyGate / Batch pre-flight aborts never touched the UI:
+        // return immediately (<5ms) instead of waiting 700ms for a post-action live_view settle.
+        Some(_)
+            if matches!(
+                &res,
+                Err(e) if e.contains("[ZERO-GAP FENCE ABORT]")
+                    || e.contains("[SAFETY GATE TARGET MISMATCH]")
+                    || e.starts_with("Batch pre-flight failed before step 1")
+            ) =>
+        {
+            None
+        }
         // "Nothing changed here" is not a failed action: the effect can be in another window.
         Some(wish)=>crate::live_view::report(st,if res.as_ref().is_err_and(|e|!e.starts_with("[FAILED: no_effect]")){wish.unproved()}else{wish}).await,
         None=>None,

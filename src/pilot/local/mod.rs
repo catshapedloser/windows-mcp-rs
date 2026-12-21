@@ -6,7 +6,7 @@ mod aim;
 mod ax_compact;
 mod coalesce;
 mod flags;
-mod kv_compact;
+use super::local_kv_compact as kv_compact;
 mod pick;
 mod translate;
 
@@ -28,7 +28,7 @@ use tokio::{
 };
 
 /// Loading twenty gigabytes from a cold disk takes a while.
-const STARTING: Duration = Duration::from_secs(120);
+const STARTING: Duration = Duration::from_secs(180);
 const ANSWERING: Duration = Duration::from_secs(180);
 const PID: &str = "llama.pid";
 
@@ -213,6 +213,7 @@ async fn ready(runner: &Shared) -> Result<(String, String), String> {
     let began = Instant::now();
     loop {
         if !matches!(started.child.try_wait(), Ok(None)) {
+            let _ = std::fs::remove_file(state_file("llama.pid"));
             return Err("llama-server stopped while loading. See llama.log.".into());
         }
         let health = web.get(format!("{}/health", started.url)).timeout(Duration::from_secs(2)).send().await;
@@ -220,6 +221,9 @@ async fn ready(runner: &Shared) -> Result<(String, String), String> {
             break;
         }
         if began.elapsed() > STARTING {
+            let _ = started.child.kill().await;
+            let _ = started.child.wait().await;
+            let _ = std::fs::remove_file(state_file("llama.pid"));
             return Err("The local model took too long to load.".into());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
