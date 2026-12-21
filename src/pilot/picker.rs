@@ -284,7 +284,12 @@ pub fn control_with_catalog(text: &str, previous: &Preference, models: &[Value])
         }
     }
     let norm = super::normalized(text);
-    let s = super::language::request(&norm).trim_end_matches(" please");
+    let mut s = super::language::request(&norm).trim_end_matches(" please").trim();
+    for prefix in ["please ", "can you ", "could you ", "try to ", "let's ", "lets "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
     let candidate = [
         "use model ",
         "set model to ",
@@ -342,7 +347,12 @@ fn extract_billing(phrase: &str) -> (&str, Option<BillingMode>) {
 
 pub fn control(text: &str, previous: &Preference) -> Option<Control> {
     let norm = super::normalized(text);
-    let s = super::language::request(&norm).trim_end_matches(" please");
+    let mut s = super::language::request(&norm).trim_end_matches(" please").trim();
+    for prefix in ["please ", "can you ", "could you ", "try to ", "let's ", "lets "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
     match s {
         "models" | "model picker" | "show models" | "open model picker" | "show model stats"
         | "choose a model" | "show my models" => return Some(Control::Show),
@@ -428,6 +438,8 @@ pub fn control(text: &str, previous: &Preference) -> Option<Control> {
         "change to ",
         "use provider ",
         "use ",
+        "run on ",
+        "run ",
     ]
     .iter()
     .find_map(|v| s.strip_prefix(v))?;
@@ -480,7 +492,7 @@ pub fn control(text: &str, previous: &Preference) -> Option<Control> {
         return Some(Control::Client("Gemini"));
     }
     // Speech often hears "Holo" as a word it knows.
-    let local = phrase.trim_start_matches("the ").trim_end_matches(" model");
+    let local = phrase.trim_start_matches("the ").trim_end_matches(" model").trim_end_matches(" mode").trim();
     if matches!(local, "holo" | "holo4" | "holo 4" | "hollow" | "local" | "offline" | "on this mac") {
         p.provider = "local".into();
         p.model = "holo4".into();
@@ -1656,5 +1668,29 @@ mod meter_tests {
         let counted = |input: u64, requests: u64| json!({"inputTokens": input, "modelRequests": requests});
         assert_eq!(meter.added("c", &counted(500, 3)).requests, 3);
         assert_eq!(meter.added("c", &counted(900, 5)).requests, 2);
+    }
+
+    #[test]
+    fn test_v0961_local_model_nl_phrases_and_polite_prefixes() {
+        let prev = Preference::default();
+        for phrase in [
+            "use local model",
+            "use the local model",
+            "switch to local model",
+            "use local",
+            "run local model",
+            "please use local model",
+            "can you run on the local model",
+            "could you switch to local mode",
+            "let's use holo4",
+        ] {
+            match control(phrase, &prev) {
+                Some(Control::Pick(p)) => {
+                    assert_eq!(p.provider, "local", "phrase={phrase}");
+                    assert_eq!(p.model, "holo4", "phrase={phrase}");
+                }
+                other => panic!("expected Control::Pick(local/holo4) for {phrase:?}, got {other:?}"),
+            }
+        }
     }
 }

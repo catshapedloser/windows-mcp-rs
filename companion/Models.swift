@@ -42,6 +42,9 @@ struct LocalModelCardItem:Equatable {
     private let formView=Controls(frame:.init(x:0,y:0,width:538,height:623))
     let directory=AgentDirectory()
     let book=ConnectionBook(frame:NSRect(x:0,y:105,width:538,height:518))
+    var hasVerifiedLocalModel:Bool {
+        readiness.localReady || !localActiveKey.isEmpty || localCards.contains(where:{$0.selectable})
+    }
     private let heading=NSTextField(labelWithString:"Models")
     var bookButton:NSButton{shell.button(for:book.isHidden ? .agents:.models)}
     private let strip=AgentStrip(frame:NSRect(x:27,y:118,width:484,height:40))
@@ -611,7 +614,11 @@ struct LocalModelCardItem:Equatable {
                 ? "Verified local GGUF models with passing scorecards run free on this Mac."
                 : "\(localCards.filter(\.selectable).count)/\(localCards.count) local models verified for this Mac."
             other.title="Choose work folder..."
-            main.title=connected ? "Switch to Local only":"Use local controls"
+            if hasVerifiedLocalModel {
+                main.title = (connected && (plan == "Local" || plan == "This Mac" || plan.lowercased().contains("holo"))) ? "Done" : "Use Local Model"
+            } else {
+                main.title=connected ? "Switch to Local only":"Use local controls"
+            }
         case .codex:
             if loading {
                 signed.stringValue="Checking ChatGPT..."

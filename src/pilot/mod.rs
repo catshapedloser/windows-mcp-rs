@@ -2360,11 +2360,21 @@ impl Session {
                 }
                 if matches!(
                     t.as_str(),
-                    "disconnect chatgpt"
-                        | "disconnect chat gpt"
-                        | "use local mode"
-                        | "switch to local mode"
+                    "use local mode" | "switch to local mode"
                 ) {
+                    let has_local = !local_models::collect_live_local_inventory(None).cards.is_empty();
+                    if has_local {
+                        self.preference.provider = "local".into();
+                        self.preference.model = "holo4".into();
+                        self.preference.effort.clear();
+                        let pref = self.preference.clone();
+                        let _ = self.ui.try_send((codex::PRIVATE, json!({"phase":"choose_agent","on":true,"preference":pref})));
+                    } else {
+                        let _ = self.ui.try_send((codex::PRIVATE, json!({"phase":"choose_agent","on":false})));
+                    }
+                    return;
+                }
+                if matches!(t.as_str(), "disconnect chatgpt" | "disconnect chat gpt") {
                     let _ = self.ui.try_send((codex::PRIVATE, json!({"phase":"choose_agent","on":false})));
                     return;
                 }

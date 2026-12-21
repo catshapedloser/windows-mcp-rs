@@ -36,7 +36,7 @@ import AppKit
             guard let self else{return}
             switch service{
             case .local:
-                localOnly()
+                useLocalModel()
                 if !visible{toggle()}
                 models.orderOut(nil)
             case .codex,.claude,.gemini:

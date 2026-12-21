@@ -56,7 +56,7 @@ import AppKit
         guard mode.indices.contains(startup.selectedSegment) else{return}
         let choice=mode[startup.selectedSegment]
         if app.providers.save(choice){
-            if choice == .local{app.localOnly()}
+            if choice == .local{app.useLocalModel()}
             if choice == .automatic && !app.agent.connected{app.enableChat()}
             if choice == .ask && app.agent.connected{
                 app.wire.send(["kind":"codex","on":false])

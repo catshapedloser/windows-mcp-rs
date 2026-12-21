@@ -288,20 +288,28 @@ struct Addressed {
     origin: (i32, i32),
 }
 
+/// Chooses the topmost visible same-PID window under the click point first (preserving
+/// open dropdown/menu popups), falling back to an explicit occluded `window_handle`.
+pub(super) fn choose_addressed_window(
+    under_same_pid: Option<(u32, (i32, i32))>,
+    explicit_wid: Option<(u32, (i32, i32))>,
+) -> Option<(u32, (i32, i32))> {
+    under_same_pid.or(explicit_wid)
+}
+
 impl Addressed {
     fn under(pid: i32, at: (i32, i32)) -> Option<Self> {
         super::sys::window_under(pid, at.0, at.1).map(|(window, r)| Self { window, origin: (r.left, r.top) })
     }
 
-    /// Prefers an explicit `window_handle` (when owned by `pid` and visible) so
-    /// occluded multi-window Electron/browser targets always receive the exact window stamp.
+    /// Prefers the topmost visible same-PID window under `at` (e.g. an open dropdown popup),
+    /// falling back to `wid` only when no visible same-PID window covers `at`.
     fn for_target(pid: i32, wid: Option<u32>, at: (i32, i32)) -> Option<Self> {
-        if let Some(id) = wid {
-            if let Some(w) = super::sys::visible_window(id).filter(|w| w.pid == pid) {
-                return Some(Self { window: w.id, origin: (w.rect.left, w.rect.top) });
-            }
-        }
-        Self::under(pid, at)
+        let under = Self::under(pid, at).map(|a| (a.window, a.origin));
+        let explicit = wid
+            .and_then(|id| super::sys::visible_window(id).filter(|w| w.pid == pid))
+            .map(|w| (w.id, (w.rect.left, w.rect.top)));
+        choose_addressed_window(under, explicit).map(|(window, origin)| Self { window, origin })
     }
 
     unsafe fn stamp(&self, e: CGEventRef, at: (i32, i32)) {

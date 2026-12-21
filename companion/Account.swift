@@ -245,7 +245,14 @@ enum AgentMode:Equatable {
             case "ready":
                 agentMode(.ready)
                 models.detected(true)
-                let remembered=providers.save(.automatic)
+                let isLocalEngine = detail.lowercased().contains("holo")
+                    || detail.lowercased().contains("local")
+                    || detail.lowercased().contains("this mac")
+                    || providers.choice.provider == "local"
+                let targetStartup:Providers.Startup = isLocalEngine ? .local : .automatic
+                let remembered = isLocalEngine && providers.choice.startup == .local
+                    ? true
+                    : providers.save(targetStartup)
                 update(payer.product+" ready",remembered ? providers.currentName:"For this session")
                 hud.react(.done);idle()
             case "quiet":

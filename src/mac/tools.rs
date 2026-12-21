@@ -480,10 +480,33 @@ fn stray(pid: i32) -> bool {
 pub(crate) const NOTHING_CHANGED: &str = "[FAILED: no_effect] no change in target window";
 const THEIRS: &str = "The owner is using that window. Pass window_handle for the window you mean, theirs included. No input sent.";
 
+/// Avoids `AXRaise`/`AXMain` on a parent window when its PID is already frontmost and
+/// has an open popup/menu overlay, preventing macOS/Chrome from dismissing the dropdown.
+pub(super) fn should_skip_raise_for_popup(is_frontmost_pid: bool, has_popup: bool) -> bool {
+    is_frontmost_pid && has_popup
+}
+
+/// True when the set of visible `CGWindow` bounds (including `layer > 0` popups) changed.
+pub(super) fn popup_window_bounds_changed(
+    before: &[(u32, i32, i32, i32, i32)],
+    after: &[(u32, i32, i32, i32, i32)],
+) -> bool {
+    before != after
+}
+
 fn show_target(a: &Value) {
     if !may_show() { return }
     let Some(w) = arg_i64(a, "window_handle").and_then(|h| u32::try_from(h).ok()).and_then(sys::window_exact) else { return };
     let app = El::app(w.pid);
+    let is_front_pid = sys::front_pid() == Some(w.pid);
+    let has_popup = is_front_pid && sys::has_popup_window(w.pid);
+    let has_sibling_under = is_front_pid
+        && arg_i64(a, "x")
+            .zip(arg_i64(a, "y"))
+            .is_some_and(|(x, y)| sys::same_pid_popup_under(w.pid, w.id, x as i32, y as i32));
+    if should_skip_raise_for_popup(is_front_pid, has_popup || has_sibling_under) {
+        return;
+    }
     let in_front = || sys::front_pid() == Some(w.pid)
         && app.el_attr("AXFocusedWindow").and_then(|f| f.window_id()) == Some(w.id);
     if in_front() { return }
@@ -3536,10 +3559,17 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     };
     if let Some(id)=window_handle {
         // The window list says where an event to this app lands. A file dialog
-        // sheet needs that, since it reports the window behind it as its own.
-        let lands = handle_pid.and_then(|p| sys::window_under(p, x, y)).is_some_and(|(under, _)| under == id);
+        // sheet or open Chrome dropdown popup is a sibling same-PID window on top.
+        let lands = handle_pid
+            .and_then(|p| sys::window_under(p, x, y))
+            .is_some_and(|(under, _)| under == id || handle_pid.is_some_and(|p| sys::same_pid_popup_under(p, id, x, y)));
         // An open menu is its own window on top, and its items report no window.
-        let matches=lands || target.as_ref().is_some_and(|el| Some(el.pid())==handle_pid && (el.role()=="AXMenuItem" || inside_window(el,id)));
+        let matches = lands
+            || target.as_ref().is_some_and(|el| {
+                Some(el.pid()) == handle_pid
+                    && (matches!(el.role().as_str(), "AXMenuItem" | "AXPopover" | "AXMenu")
+                        || inside_window(el, id))
+            });
         if !matches{
             // Say what is there, so the next move can deal with it in one try.
             let there=holds(target.as_ref());
@@ -3668,6 +3698,7 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
     crate::pilot::availability::require_desktop()?;
     crate::interrupt::check_interrupt()?;
     let before = (pid>0).then(||click_state(pid, target.as_ref()));
+    let before_popup_wins = if pid > 0 { sys::pid_window_bounds(pid) } else { Vec::new() };
     // A keypad's button changes a readout elsewhere in the window, not itself.
     let aimed = (pid>0).then(|| {
         window_handle
@@ -3732,6 +3763,9 @@ fn click(ctx: &mut Ctx, a: &Value, bg: bool, ov: &crate::overlay::OverlayHandle)
                 if changed(&before.windows,&now.windows) || changed(&before.title,&now.title)
                     || matches!((&before.focus,&now.focus),(Some(old),Some(new)) if !old.same(new)) {
                     return Ok(format!("{msg} [verified: target state]"));
+                }
+                if pid > 0 && popup_window_bounds_changed(&before_popup_wins, &sys::pid_window_bounds(pid)) {
+                    return Ok(format!("{msg} [verified: popup menu changed]"));
                 }
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 // Early, so a key on a keypad is not held up.
@@ -6045,5 +6079,32 @@ mod window_delta_witness_tests {
         assert!(super::should_verify_scroll_window_backing(true, Some(42), 42));
         assert!(super::should_verify_scroll_window_backing(false, Some(99), 42));
         assert!(!super::should_verify_scroll_window_backing(false, Some(42), 42));
+    }
+
+    #[test]
+    fn test_v0961_dropdown_addressed_window_prefers_top_same_pid_popup() {
+        let popup = (902, (120, 240));
+        let main = (101, (0, 0));
+        assert_eq!(super::super::input::choose_addressed_window(Some(popup), Some(main)), Some(popup));
+        assert_eq!(super::super::input::choose_addressed_window(None, Some(main)), Some(main));
+        assert_eq!(super::super::input::choose_addressed_window(None, None), None);
+    }
+
+    #[test]
+    fn test_v0961_dropdown_skip_raise_and_web_leaf_and_popup_delta() {
+        assert!(super::should_skip_raise_for_popup(true, true));
+        assert!(!super::should_skip_raise_for_popup(true, false));
+        assert!(!super::should_skip_raise_for_popup(false, true));
+
+        for role in ["AXPopUpButton", "AXMenuButton", "AXMenuItem", "AXComboBox", "AXStaticText", "AXImage"] {
+            assert!(super::super::ax::is_web_dropdown_or_leaf(role, true), "{role} in web must single-click");
+            assert!(!super::super::ax::is_web_dropdown_or_leaf(role, false), "{role} outside web unchanged");
+        }
+        assert!(!super::super::ax::is_web_dropdown_or_leaf("AXButton", true));
+
+        let before = vec![(101u32, 0, 0, 1280, 800)];
+        let after_open = vec![(101u32, 0, 0, 1280, 800), (902u32, 120, 240, 320, 460)];
+        assert!(super::popup_window_bounds_changed(&before, &after_open));
+        assert!(!super::popup_window_bounds_changed(&before, &before));
     }
 }

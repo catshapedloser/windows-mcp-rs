@@ -2557,6 +2557,16 @@ pub(crate) fn plan_ax_scrollbar_next(cur: f64, amount: i32, settable: bool) -> O
     Some(next)
 }
 
+/// True when a left click targets a web dropdown/menu/leaf where walking ancestors for
+/// `AXPress` risks toggling a parent container and double-clicking the popup closed.
+pub(super) fn is_web_dropdown_or_leaf(role: &str, in_web: bool) -> bool {
+    in_web
+        && matches!(
+            role,
+            "AXPopUpButton" | "AXMenuButton" | "AXMenuItem" | "AXComboBox" | "AXStaticText" | "AXImage"
+        )
+}
+
 /// Performs `act` through Accessibility (no mouse, keyboard or focus change).
 /// `target` is the element recorded by Snapshot for a label; otherwise the element at (x, y).
 pub fn background(target: Option<&El>, x: i32, y: i32, act: &BgAct) -> Result<String, String> {
@@ -2567,6 +2577,9 @@ pub fn background(target: Option<&El>, x: i32, y: i32, act: &BgAct) -> Result<St
     };
     match act {
         BgAct::Click { right } => {
+            if !*right && is_web_dropdown_or_leaf(&start.role(), in_web_page(&start)) {
+                return Err("web dropdown takes a single CGEvent click".into());
+            }
             // Before anything else: an item's name and cell also offer to open
             // it, which one click must not do.
             if !*right {

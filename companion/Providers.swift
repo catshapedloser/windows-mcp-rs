@@ -79,7 +79,10 @@ import AppKit
         }
         app.models.checkOtherAgents()
         switch choice.startup{
-        case .local:break
+        case .local:
+            if app.models.hasVerifiedLocalModel || choice.provider == "local" {
+                app.useLocalModel()
+            }
         case .automatic: app.enableChat()
         case .ask:
             state = .checking
@@ -90,10 +93,18 @@ import AppKit
     /// delivery or side effects are uncertain.
     private var lastAttempt:ContinuousClock.Instant?
     func prepareForRequest(_ app:Controller) {
-        guard choice.startup == .automatic,app.agent == .local,app.companionAttached,
+        guard app.agent == .local,app.companionAttached,
               app.connected,!app.presence.held,app.readerCount==0,
               !app.diagnostics.enabled || app.diagnostics.planTest || app.diagnostics.livePhoneTest
               else{return}
+        if choice.startup == .local {
+            guard app.models.hasVerifiedLocalModel || choice.provider == "local" else{return}
+            if let lastAttempt,lastAttempt.duration(to:.now) < .seconds(4){return}
+            lastAttempt = .now
+            app.useLocalModel()
+            return
+        }
+        guard choice.startup == .automatic else{return}
         if let lastAttempt,lastAttempt.duration(to:.now) < .seconds(4){return}
         lastAttempt = .now
         app.enableChat()
@@ -164,7 +175,34 @@ import AppKit
 }
 
 @MainActor extension Controller{
+    func useLocalModel(){
+        guard connected,!presence.held else{update("Pilot paused","Resume first");return}
+        if providers.hasOffer || showingAgent {shelf.clear()}
+        let localKey = "holo4"
+        let pref:[String:Any] = [
+            "provider":"local",
+            "model":localKey,
+            "effort":"",
+            "priority":providers.choice.priority,
+            "billing":"auto"
+        ]
+        _=providers.save(.local,model:pref)
+        if models.hasVerifiedLocalModel {
+            wire.send(["kind":"codex","on":true,"preference":pref])
+            update("Connecting local model","On this Mac")
+        } else {
+            providers.local()
+            agentMode(.local)
+            wire.send(["kind":"codex","on":false])
+            update("On this Mac","No local model installed")
+            idle()
+        }
+    }
     func localOnly(){
+        if models.hasVerifiedLocalModel {
+            useLocalModel()
+            return
+        }
         if providers.hasOffer || showingAgent {shelf.clear()}
         providers.local()
         agentMode(.local)

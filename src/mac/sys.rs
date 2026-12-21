@@ -133,6 +133,29 @@ pub fn window_under(pid: i32, x: i32, y: i32) -> Option<(u32, Rect)> {
         .map(|w| (w.id, w.rect))
 }
 
+/// Visible window snapshot for `pid` (including `layer > 0` popup/menu/popover windows).
+pub fn pid_window_bounds(pid: i32) -> Vec<(u32, i32, i32, i32, i32)> {
+    let mut rows: Vec<(u32, i32, i32, i32, i32)> = cg_windows(true)
+        .into_iter()
+        .filter(|w| w.pid == pid && w.alpha > 0.0)
+        .map(|w| (w.id, w.rect.left, w.rect.top, w.rect.right, w.rect.bottom))
+        .collect();
+    rows.sort_unstable_by_key(|r| r.0);
+    rows
+}
+
+/// True when `pid` currently owns any visible floating/popup/menu overlay window (`layer > 0`).
+pub fn has_popup_window(pid: i32) -> bool {
+    cg_windows(true)
+        .into_iter()
+        .any(|w| w.pid == pid && w.alpha > 0.0 && w.layer > 0)
+}
+
+/// True when a visible sibling popup/menu window of `pid` (not `main_wid`) covers `(x, y)`.
+pub fn same_pid_popup_under(pid: i32, main_wid: u32, x: i32, y: i32) -> bool {
+    window_under(pid, x, y).is_some_and(|(under, _)| under != main_wid)
+}
+
 /// Ordinary on-screen windows as the doctor needs them: (pid, owned by another process,
 /// title). A title is blank for another app's window when Screen Recording is not working.
 pub fn doctor_window_rows() -> Vec<(i32, bool, String)> {

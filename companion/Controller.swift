@@ -1278,7 +1278,13 @@ import QuartzCore
         case "unavailable":
             let why:String
             if detail.isEmpty || detail=="No agent listening" {
-                if providers.choice.startup == .local {why="Local only. Say “Use ChatGPT” to connect."}
+                if providers.choice.startup == .local {
+                    if models.hasVerifiedLocalModel {
+                        useLocalModel()
+                        return
+                    }
+                    why="No local model installed. Download one in Models or say “Use ChatGPT”."
+                }
                 else if case .unavailable(let reason)=providers.state {why=reason}
                 else {why="No agent is ready. Try connecting ChatGPT."}
             } else {why=detail}
