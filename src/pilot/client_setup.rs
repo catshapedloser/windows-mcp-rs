@@ -341,6 +341,7 @@ pub(super) fn claude_api_key_saved() -> bool {
 /// - `Plan`: requires Claude Code OAuth login
 /// - `Api`: requires a saved Claude API key in Keychain
 /// - `Auto`: ready when EITHER Claude OAuth OR a saved Claude API key exists
+#[cfg(target_os = "macos")]
 pub(super) fn claude_cli_for_billing(billing: super::picker::BillingMode) -> R<PathBuf> {
     let path = claude_binary()?;
     match billing {
@@ -369,6 +370,7 @@ pub(super) fn claude_cli_for_billing(billing: super::picker::BillingMode) -> R<P
 }
 
 /// Check Claude readiness for Pilot (OAuth sign-in OR saved Claude API key in Keychain).
+#[cfg(target_os = "macos")]
 pub(super) fn claude_cli() -> R<PathBuf> {
     claude_cli_for_billing(super::picker::BillingMode::Auto)
 }
