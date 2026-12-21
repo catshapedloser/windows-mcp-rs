@@ -372,9 +372,12 @@ fn run_patch(a: &Value) -> Result<String, String> {
     } else {
         content.replacen(old_text, new_text, 1)
     };
-    crate::undo::record_before_write(&p, "FileSystem.patch");
+    let pending_undo = crate::undo::capture_before_write(&p, "FileSystem.patch");
     std::fs::write(&p, updated.as_bytes())
         .map_err(|e| format!("patch write {}: {e}", p.display()))?;
+    if let Some(u) = pending_undo {
+        u.commit();
+    }
     let dt_ms = t0.elapsed().as_millis();
     Ok(format!(
         "Patched {} ({} replacement{}, {}ms)",
@@ -470,8 +473,11 @@ fn run_write_b64(a: &Value) -> Result<String, String> {
     if let Some(parent) = p.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    crate::undo::record_before_write(&p, "FileSystem write_b64");
+    let pending_undo = crate::undo::capture_before_write(&p, "FileSystem write_b64");
     std::fs::write(&p, &bytes).map_err(|e| format!("write_b64 write {}: {e}", p.display()))?;
+    if let Some(u) = pending_undo {
+        u.commit();
+    }
     Ok(format!(
         "Wrote {} bytes to {} (sha256={digest}, verified={}, {}ms)",
         bytes.len(),

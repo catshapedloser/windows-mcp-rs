@@ -1023,8 +1023,11 @@ pub fn filesystem(a: &Value) -> R<String> {
                 f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
                 Ok(format!("Appended {} characters to {pd}", content.chars().count()))
             } else {
-                crate::undo::record_before_write(&path, "FileSystem.write");
+                let pending_undo = crate::undo::capture_before_write(&path, "FileSystem.write");
                 std::fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())?;
+                if let Some(p) = pending_undo {
+                    p.commit();
+                }
                 Ok(format!("Wrote {} characters to {pd}", content.chars().count()))
             }
         }

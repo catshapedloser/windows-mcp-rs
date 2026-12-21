@@ -227,6 +227,10 @@ pub struct TaskCheckpoint {
     pub steps: BTreeMap<usize, StepCheckpoint>,
 }
 
+fn default_idem_status() -> String {
+    "ok".into()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IdempotencyEntry {
     pub key: String,
@@ -234,6 +238,24 @@ pub struct IdempotencyEntry {
     pub tool: String,
     pub completed_at: String,
     pub summary: String,
+    #[serde(default = "default_idem_status")]
+    pub status: String, // "in_flight" | "ok"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_file: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum IdempotencyDecision {
+    /// Key has never started, or crashed in-flight BEFORE `expect_file` materialized on disk.
+    Proceed,
+    /// Key already completed normally (`status == "ok"`).
+    SkipCompleted(IdempotencyEntry),
+    /// Key was `in_flight` across an abrupt crash (`SIGKILL`) and `expect_file` already exists on disk;
+    /// promoted atomically to `status == "ok"` so the side effect is NEVER duplicated.
+    SkipReconciled(IdempotencyEntry),
+    /// Key was `in_flight` across an abrupt crash with no `expect_file` to reconcile; fail closed
+    /// (at-most-once) instead of blindly re-firing an opaque side effect.
+    SkipInFlightUnreconciled(IdempotencyEntry),
 }
 
 pub fn sanitize_id(id: &str) -> String {
@@ -288,9 +310,23 @@ pub(crate) fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
             .map_err(|e| format!("open {}: {e}", tmp.display()))?;
         f.write_all(contents.as_bytes())
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
     }
     #[cfg(not(unix))]
-    std::fs::write(&tmp, contents).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+        f.write_all(contents.as_bytes())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+    }
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("rename {}: {e}", path.display())
@@ -417,6 +453,12 @@ impl AsyncCheckpointWriter {
         }
     }
 
+    /// Wakes the background writer immediately (bypassing the 15ms coalesce sleep) for
+    /// high-durability checkpoints such as idempotent side-effect steps.
+    pub fn flush_now(&self) {
+        self.flush_now.notify_one();
+    }
+
     /// Number of coalesced atomic disk writes completed so far (useful for telemetry and tests).
     #[allow(dead_code)]
     pub fn writes_completed(&self) -> usize {
@@ -436,21 +478,27 @@ pub fn check_idempotency(cfg_dir: &Path, key: &str) -> Option<IdempotencyEntry> 
     load_idempotency_arc(cfg_dir).and_then(|map| map.get(key).cloned())
 }
 
-pub fn record_idempotency(
+pub fn begin_idempotency_intent(
     cfg_dir: &Path,
     key: &str,
     task_id: Option<&str>,
     tool: &str,
-    summary: &str,
+    expect_file: Option<&str>,
 ) -> Result<(), String> {
     let path = idempotency_file(cfg_dir);
     let key_owned = key.to_string();
+    let ef_owned = expect_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let entry = IdempotencyEntry {
         key: key_owned.clone(),
         task_id: task_id.map(|s| s.to_string()),
         tool: tool.to_string(),
         completed_at: now_iso(),
-        summary: crate::util::truncate_chars(summary, 180),
+        summary: "in_flight_wal_intent".into(),
+        status: "in_flight".into(),
+        expect_file: ef_owned,
     };
     idempotency_cache().mutate_and_swap(
         &path,
@@ -466,6 +514,73 @@ pub fn record_idempotency(
     )
 }
 
+pub async fn begin_idempotency_intent_async(
+    cfg_dir: PathBuf,
+    key: String,
+    task_id: Option<String>,
+    tool: String,
+    expect_file: Option<String>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        begin_idempotency_intent(
+            &cfg_dir,
+            &key,
+            task_id.as_deref(),
+            &tool,
+            expect_file.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("idempotency intent join error: {e}"))?
+}
+
+pub fn record_idempotency_with_file(
+    cfg_dir: &Path,
+    key: &str,
+    task_id: Option<&str>,
+    tool: &str,
+    summary: &str,
+    expect_file: Option<&str>,
+) -> Result<(), String> {
+    let path = idempotency_file(cfg_dir);
+    let key_owned = key.to_string();
+    let ef_owned = expect_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let entry = IdempotencyEntry {
+        key: key_owned.clone(),
+        task_id: task_id.map(|s| s.to_string()),
+        tool: tool.to_string(),
+        completed_at: now_iso(),
+        summary: crate::util::truncate_chars(summary, 180),
+        status: "ok".into(),
+        expect_file: ef_owned,
+    };
+    idempotency_cache().mutate_and_swap(
+        &path,
+        |s| serde_json::from_str(s).ok(),
+        move |map| {
+            map.insert(key_owned, entry);
+            (true, ())
+        },
+        |p, map| {
+            let s = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+            atomic_write(p, &s)
+        },
+    )
+}
+
+pub fn record_idempotency(
+    cfg_dir: &Path,
+    key: &str,
+    task_id: Option<&str>,
+    tool: &str,
+    summary: &str,
+) -> Result<(), String> {
+    record_idempotency_with_file(cfg_dir, key, task_id, tool, summary, None)
+}
+
 pub async fn record_idempotency_async(
     cfg_dir: PathBuf,
     key: String,
@@ -478,6 +593,104 @@ pub async fn record_idempotency_async(
     })
     .await
     .map_err(|e| format!("idempotency join error: {e}"))?
+}
+
+/// Evaluates an existing idempotency record, reconciling any `in_flight` WAL intent
+/// left behind by an abrupt crash (`SIGKILL`):
+/// - `status != "in_flight"` -> `SkipCompleted`
+/// - `status == "in_flight"` + `expect_file` exists on disk -> atomically promote to `"ok"` & `SkipReconciled`
+/// - `status == "in_flight"` + `expect_file` absent on disk -> `Proceed` (crash happened before artifact committed)
+/// - `status == "in_flight"` + no `expect_file` -> `SkipInFlightUnreconciled` (fail-closed at-most-once)
+pub fn evaluate_and_reconcile_idempotency(
+    cfg_dir: &Path,
+    key: &str,
+    step_expect_file: Option<&str>,
+) -> IdempotencyDecision {
+    let Some(prev) = check_idempotency(cfg_dir, key) else {
+        return IdempotencyDecision::Proceed;
+    };
+    if prev.status != "in_flight" {
+        return IdempotencyDecision::SkipCompleted(prev);
+    }
+    let resolved_ef = step_expect_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            prev.expect_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(ef) = resolved_ef {
+        if Path::new(ef).exists() {
+            let summary = format!("reconciled post-crash via expect_file ({ef})");
+            let _ = record_idempotency_with_file(
+                cfg_dir,
+                key,
+                prev.task_id.as_deref(),
+                &prev.tool,
+                &summary,
+                Some(ef),
+            );
+            let promoted = check_idempotency(cfg_dir, key).unwrap_or(IdempotencyEntry {
+                status: "ok".into(),
+                summary,
+                ..prev
+            });
+            return IdempotencyDecision::SkipReconciled(promoted);
+        }
+        return IdempotencyDecision::Proceed;
+    }
+    IdempotencyDecision::SkipInFlightUnreconciled(prev)
+}
+
+/// Clears an `in_flight` WAL intent ONLY on clean non-crash step failure (provided any
+/// `expect_file` did NOT materialize on disk), so ordinary retries can proceed cleanly.
+pub fn clear_idempotency_if_inflight(
+    cfg_dir: &Path,
+    key: &str,
+    step_expect_file: Option<&str>,
+) -> Result<bool, String> {
+    let path = idempotency_file(cfg_dir);
+    let step_ef_owned = step_expect_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    idempotency_cache().mutate_and_swap(
+        &path,
+        |s| serde_json::from_str(s).ok(),
+        move |map| {
+            let should_remove = match map.get(key) {
+                Some(e) if e.status == "in_flight" => {
+                    let ef = step_ef_owned.as_deref().or(e.expect_file.as_deref());
+                    !ef.is_some_and(|p| Path::new(p).exists())
+                }
+                _ => false,
+            };
+            if should_remove {
+                map.remove(key);
+                (true, true)
+            } else {
+                (false, false)
+            }
+        },
+        |p, map| {
+            let s = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+            atomic_write(p, &s)
+        },
+    )
+}
+
+pub async fn clear_idempotency_if_inflight_async(
+    cfg_dir: PathBuf,
+    key: String,
+    step_expect_file: Option<String>,
+) -> Result<bool, String> {
+    tokio::task::spawn_blocking(move || {
+        clear_idempotency_if_inflight(&cfg_dir, &key, step_expect_file.as_deref())
+    })
+    .await
+    .map_err(|e| format!("idempotency clear join error: {e}"))?
 }
 
 pub fn clear_idempotency(cfg_dir: &Path, key: &str) -> Result<bool, String> {
@@ -634,6 +847,62 @@ mod durable_cache_tests {
         assert!(clear_idempotency(&td, "submit_app_1").unwrap());
         assert!(check_idempotency(&td, "submit_app_1").is_none());
         assert_eq!(idempotency_cache().disk_read_count_for(&ipath), idem_reads_before);
+
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_v089_two_phase_wal_idempotency_crash_reconciliation() {
+        let td = std::env::temp_dir().join(format!(
+            "wmcp_durable_wal_{}",
+            crate::util::rand_token(8)
+        ));
+        std::fs::create_dir_all(&td).unwrap();
+
+        // 1) Crash AFTER expect_file materialized -> reconcile & skip (0 duplicates, 0 lost steps)
+        let f_done = td.join("step_040.txt");
+        begin_idempotency_intent(
+            &td,
+            "k40",
+            Some("g6"),
+            "PowerShell",
+            Some(&f_done.to_string_lossy()),
+        )
+        .unwrap();
+        std::fs::write(&f_done, "step=040").unwrap();
+        let d1 = evaluate_and_reconcile_idempotency(&td, "k40", Some(&f_done.to_string_lossy()));
+        assert!(matches!(d1, IdempotencyDecision::SkipReconciled(_)));
+        let after = check_idempotency(&td, "k40").unwrap();
+        assert_eq!(after.status, "ok");
+
+        // 2) Crash BEFORE expect_file materialized -> safe to Proceed once cleanly
+        let f_missing = td.join("step_041.txt");
+        begin_idempotency_intent(
+            &td,
+            "k41",
+            Some("g6"),
+            "PowerShell",
+            Some(&f_missing.to_string_lossy()),
+        )
+        .unwrap();
+        let d2 =
+            evaluate_and_reconcile_idempotency(&td, "k41", Some(&f_missing.to_string_lossy()));
+        assert!(matches!(d2, IdempotencyDecision::Proceed));
+
+        // 3) Crash on opaque side effect without expect_file -> fail closed (at-most-once)
+        begin_idempotency_intent(&td, "k_opaque", Some("g6"), "Browser", None).unwrap();
+        let d3 = evaluate_and_reconcile_idempotency(&td, "k_opaque", None);
+        assert!(matches!(d3, IdempotencyDecision::SkipInFlightUnreconciled(_)));
+
+        // 4) Clean error clears in_flight when artifact absent so normal retries proceed
+        assert!(clear_idempotency_if_inflight(&td, "k41", Some(&f_missing.to_string_lossy())).unwrap());
+        assert!(check_idempotency(&td, "k41").is_none());
+
+        // 5) Legacy _idempotency.json without status field deserializes as status="ok"
+        let legacy = r#"{"k_legacy":{"key":"k_legacy","task_id":"t0","tool":"Wait","completed_at":"2026-01-01T00:00:00Z","summary":"old"}}"#;
+        std::fs::write(idempotency_file(&td), legacy).unwrap();
+        let d4 = evaluate_and_reconcile_idempotency(&td, "k_legacy", None);
+        assert!(matches!(d4, IdempotencyDecision::SkipCompleted(_)));
 
         let _ = std::fs::remove_dir_all(&td);
     }

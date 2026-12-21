@@ -335,9 +335,55 @@ fn save_persisted_sha256_cache(cache_path: &Path, cache: &PersistedSha256Cache) 
 #[derive(Default)]
 struct GlobalSha256CacheState {
     loaded_path: Option<PathBuf>,
+    loaded_disk_stamp: Option<(u64, u128)>,
     cache: PersistedSha256Cache,
     hits: u64,
     misses: u64,
+}
+
+fn cache_disk_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((meta.len(), mtime_ns))
+}
+
+fn sync_cache_from_disk_if_changed(st: &mut GlobalSha256CacheState, cp: &Path) {
+    let cur_stamp = cache_disk_stamp(cp);
+    if st.loaded_path.as_deref() != Some(cp) || st.loaded_disk_stamp != cur_stamp {
+        st.cache = load_persisted_sha256_cache(cp);
+        st.loaded_path = Some(cp.to_path_buf());
+        st.loaded_disk_stamp = cache_disk_stamp(cp);
+    }
+}
+
+/// Prunes entries pointing to moved/deleted GGUF paths from BOTH the in-memory
+/// cache and the on-disk `0600` cache file so RAM `entries` always matches disk.
+pub fn prune_stale_sha256_cache_entries_at(cache_path: &Path) -> usize {
+    let Ok(mut st) = global_sha256_cache().lock() else {
+        return 0;
+    };
+    sync_cache_from_disk_if_changed(&mut st, cache_path);
+    let before = st.cache.entries.len();
+    st.cache
+        .entries
+        .retain(|canonical, _| Path::new(canonical).is_file());
+    let removed = before.saturating_sub(st.cache.entries.len());
+    if removed > 0 {
+        st.cache.version = SHA256_CACHE_VERSION;
+        save_persisted_sha256_cache(cache_path, &st.cache);
+        st.loaded_disk_stamp = cache_disk_stamp(cache_path);
+    }
+    removed
+}
+
+pub fn prune_stale_sha256_cache_entries() -> usize {
+    let cp = default_sha256_cache_path();
+    prune_stale_sha256_cache_entries_at(&cp)
 }
 
 fn global_sha256_cache() -> &'static Mutex<GlobalSha256CacheState> {
@@ -401,10 +447,7 @@ pub fn verify_gguf_file_against_scorecard_with_cache(
     if !bypass_cache {
         if let Some(cp) = cache_path {
             if let Ok(mut st) = global_sha256_cache().lock() {
-                if st.loaded_path.as_deref() != Some(cp) {
-                    st.cache = load_persisted_sha256_cache(cp);
-                    st.loaded_path = Some(cp.to_path_buf());
-                }
+                sync_cache_from_disk_if_changed(&mut st, cp);
                 let cached_hit = st
                     .cache
                     .entries
@@ -432,10 +475,7 @@ pub fn verify_gguf_file_against_scorecard_with_cache(
     if actual_bytes == stamp.size {
         if let Some(cp) = cache_path {
             if let Ok(mut st) = global_sha256_cache().lock() {
-                if st.loaded_path.as_deref() != Some(cp) {
-                    st.cache = load_persisted_sha256_cache(cp);
-                    st.loaded_path = Some(cp.to_path_buf());
-                }
+                sync_cache_from_disk_if_changed(&mut st, cp);
                 st.cache.version = SHA256_CACHE_VERSION;
                 while st.cache.entries.len() >= MAX_SHA256_CACHE_ENTRIES {
                     if let Some(first_key) = st.cache.entries.keys().next().cloned() {
@@ -452,6 +492,7 @@ pub fn verify_gguf_file_against_scorecard_with_cache(
                     },
                 );
                 save_persisted_sha256_cache(cp, &st.cache);
+                st.loaded_disk_stamp = cache_disk_stamp(cp);
             }
         }
     }
@@ -1014,12 +1055,15 @@ mod tests {
         );
         assert!(!hit_t);
 
-        // 7. Deleting a cached file prunes it from disk automatically on next load
+        // 7. Deleting a cached file prunes it from BOTH RAM and disk cleanly
         std::fs::remove_file(&f2).unwrap();
+        let pruned = prune_stale_sha256_cache_entries_at(&cache_file);
+        assert_eq!(pruned, 1, "prune_stale_sha256_cache_entries_at must remove moved/deleted file");
         let reloaded = load_persisted_sha256_cache(&cache_file);
         let disk_raw = std::fs::read_to_string(&cache_file).unwrap();
         assert!(!disk_raw.contains("model_b.gguf"));
-        assert!(reloaded.entries.len() <= 1);
+        assert_eq!(reloaded.entries.len(), 1);
+        assert_eq!(sha256_cache_status_json()["entries"].as_u64(), Some(1));
 
         let _ = std::fs::remove_dir_all(&td);
     }

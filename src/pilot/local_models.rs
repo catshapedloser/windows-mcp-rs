@@ -12,6 +12,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 const USABLE_RAM_FRAC: f64 = 0.65;
 const RUNTIME_OVERHEAD_GB: f64 = 1.5;
@@ -56,6 +58,8 @@ pub struct LocalSwitcherInventory {
     pub kv_slots: serde_json::Value,
     #[serde(default)]
     pub sha256_cache: serde_json::Value,
+    #[serde(default)]
+    pub refreshing: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -277,6 +281,7 @@ pub fn build_local_switcher_inventory(
         cards,
         kv_slots: super::local_slot_pin::local_kv_slots_status_json(),
         sha256_cache: super::local_slot_pin::sha256_cache_status_json(),
+        refreshing: false,
     }
 }
 
@@ -437,6 +442,7 @@ pub fn collect_live_local_inventory(preferred_key: Option<&str>) -> LocalSwitche
     for root in roots {
         scan_models_dir(&root, 3, &mut models);
     }
+    let _ = super::local_slot_pin::prune_stale_sha256_cache_entries();
     let (local_turns, total_turns, saved_tokens) = super::efficiency::local_savings_counters();
     let pin = preferred_key.map(str::to_owned).or_else(|| {
         std::env::var("PILOT_LOCAL_MODEL")
@@ -451,6 +457,127 @@ pub fn collect_live_local_inventory(preferred_key: Option<&str>) -> LocalSwitche
         total_turns,
         saved_tokens,
     )
+}
+
+#[derive(Default)]
+struct LocalInventoryCacheInner {
+    last_snapshot: Option<LocalSwitcherInventory>,
+    in_flight: bool,
+    generation: u64,
+}
+
+struct SingleFlightLocalInventory {
+    inner: Mutex<LocalInventoryCacheInner>,
+    done: tokio::sync::Notify,
+}
+
+impl SingleFlightLocalInventory {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(LocalInventoryCacheInner::default()),
+            done: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn pending_fallback(cached: Option<LocalSwitcherInventory>) -> LocalSwitcherInventory {
+        if let Some(mut snap) = cached {
+            snap.refreshing = true;
+            snap.kv_slots = super::local_slot_pin::local_kv_slots_status_json();
+            snap.sha256_cache = super::local_slot_pin::sha256_cache_status_json();
+            return snap;
+        }
+        LocalSwitcherInventory {
+            active_key: None,
+            fell_back_from_pin: false,
+            savings_pill: "Local | Verifying local models in background...".into(),
+            cards: Vec::new(),
+            kv_slots: super::local_slot_pin::local_kv_slots_status_json(),
+            sha256_cache: super::local_slot_pin::sha256_cache_status_json(),
+            refreshing: true,
+        }
+    }
+
+    async fn fetch_with_loader<F>(
+        self: &Arc<Self>,
+        max_wait: Duration,
+        loader: F,
+    ) -> LocalSwitcherInventory
+    where
+        F: FnOnce() -> LocalSwitcherInventory + Send + 'static,
+    {
+        let notified = self.done.notified();
+        let (target_gen, should_spawn, cached_copy) = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let next_gen = st.generation.saturating_add(1);
+            let spawn = if st.in_flight {
+                false
+            } else {
+                st.in_flight = true;
+                true
+            };
+            (next_gen, spawn, st.last_snapshot.clone())
+        };
+
+        if should_spawn {
+            let sf = Arc::clone(self);
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(loader).await;
+                {
+                    let mut st = sf.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok(mut inv) = res {
+                        inv.refreshing = false;
+                        st.last_snapshot = Some(inv);
+                    }
+                    st.generation = st.generation.saturating_add(1);
+                    st.in_flight = false;
+                }
+                sf.done.notify_waiters();
+            });
+        }
+
+        // Fast check in case the background task already finished before awaiting.
+        {
+            let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.generation >= target_gen {
+                if let Some(ref snap) = st.last_snapshot {
+                    return snap.clone();
+                }
+            }
+        }
+
+        let _ = tokio::time::timeout(max_wait, notified).await;
+
+        let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.generation >= target_gen {
+            if let Some(ref snap) = st.last_snapshot {
+                return snap.clone();
+            }
+        }
+        Self::pending_fallback(st.last_snapshot.clone().or(cached_copy))
+    }
+}
+
+fn global_local_inventory_sf() -> &'static Arc<SingleFlightLocalInventory> {
+    static SF: OnceLock<Arc<SingleFlightLocalInventory>> = OnceLock::new();
+    SF.get_or_init(|| Arc::new(SingleFlightLocalInventory::new()))
+}
+
+/// Non-blocking single-flight wrapper for `GET /ui/local-models` (`v0.89.0` P0.1 fix).
+///
+/// Always offloads disk scanning and streaming SHA-256 verification to `spawn_blocking`
+/// with single-flight deduplication so concurrent HTTP requests share one refresh and
+/// NEVER stall the Tokio event loop (`/health`, `/mcp`, `/ui/*`). If a cold multi-GB
+/// HDD hash exceeds `max_wait`, immediately returns the last cached snapshot (or a clean
+/// pending snapshot) with `refreshing: true` while the single background task finishes.
+pub async fn collect_live_local_inventory_nonblocking(
+    preferred_key: Option<String>,
+    max_wait: Duration,
+) -> LocalSwitcherInventory {
+    global_local_inventory_sf()
+        .fetch_with_loader(max_wait, move || {
+            collect_live_local_inventory(preferred_key.as_deref())
+        })
+        .await
 }
 
 /// Verifies sibling `scorecard.json` provenance before scanning or launching
@@ -713,5 +840,67 @@ mod tests {
         std::fs::write(td.join("scorecard.json"), pinned.to_string()).unwrap();
         assert_eq!(verify_model_file_before_boot_with_strict(&gguf, true), Ok(true));
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn nonblocking_local_inventory_is_single_flight_and_never_stalls_tokio_under_slow_hdd() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sf = Arc::new(SingleFlightLocalInventory::new());
+        let scan_calls = Arc::new(AtomicUsize::new(0));
+
+        // 1) Fire 4 concurrent callers while the blocking HDD scan takes 300ms and max_wait=40ms.
+        let t0 = std::time::Instant::now();
+        let mut futs = Vec::new();
+        for _ in 0..4 {
+            let sf_c = Arc::clone(&sf);
+            let calls_c = Arc::clone(&scan_calls);
+            futs.push(tokio::spawn(async move {
+                sf_c.fetch_with_loader(Duration::from_millis(40), move || {
+                    calls_c.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(300));
+                    build_local_switcher_inventory(&sample_models(), 24.0, None, 4, 5, 12_000)
+                })
+                .await
+            }));
+        }
+
+        // Sibling Tokio health-check task MUST stay responsive (< 40ms) while blocking scan runs.
+        let health_t0 = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let health_ms = health_t0.elapsed().as_millis();
+        assert!(
+            health_ms < 60,
+            "sibling Tokio task starved during slow scan: {health_ms}ms"
+        );
+
+        let mut results = Vec::new();
+        for h in futs {
+            results.push(h.await.unwrap());
+        }
+        let fast_elapsed = t0.elapsed();
+        assert!(
+            fast_elapsed < Duration::from_millis(200),
+            "nonblocking fetch waited too long: {fast_elapsed:?}"
+        );
+        assert!(results.iter().all(|r| r.refreshing), "initial slow callers must get refreshing=true");
+        assert_eq!(
+            scan_calls.load(Ordering::SeqCst),
+            1,
+            "single-flight must deduplicate concurrent refreshes into 1 blocking scan"
+        );
+
+        // 2) Wait for the single background scan to finish -> next call returns verified snapshot.
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        let sf_c = Arc::clone(&sf);
+        let calls_c = Arc::clone(&scan_calls);
+        let settled = sf_c
+            .fetch_with_loader(Duration::from_millis(500), move || {
+                calls_c.fetch_add(1, Ordering::SeqCst);
+                build_local_switcher_inventory(&sample_models(), 24.0, None, 4, 5, 12_000)
+            })
+            .await;
+        assert!(!settled.refreshing);
+        assert_eq!(settled.active_key.as_deref(), Some("holo-pilot-4b-v2.1"));
+        assert_eq!(scan_calls.load(Ordering::SeqCst), 2);
     }
 }

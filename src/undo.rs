@@ -43,36 +43,66 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Snapshot `path` before a write or patch. Silently skips files > 2 MiB.
-pub fn record_before_write(path: &Path, label: &str) {
+/// Pre-image snapshot held locally until the mutation succeeds (`commit()`).
+/// If the subsequent write fails (e.g. `Permission denied` on a `0444` file),
+/// dropping `PendingUndo` without calling `commit()` ensures no phantom entry
+/// pollutes the undo ring or blocks `undo_last(1)` from reverting earlier edits.
+pub struct PendingUndo {
+    path: PathBuf,
+    existed: bool,
+    prev_bytes: Vec<u8>,
+    label: String,
+}
+
+impl PendingUndo {
+    pub fn commit(self) {
+        let mut st = match state().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let id = st.next_id;
+        st.next_id += 1;
+        if st.ring.len() >= MAX_ENTRIES {
+            st.ring.pop_front();
+        }
+        st.ring.push_back(UndoEntry {
+            id,
+            path: self.path,
+            existed: self.existed,
+            prev_bytes: self.prev_bytes,
+            ts_ms: now_ms(),
+            label: self.label,
+        });
+    }
+}
+
+/// Captures `path`'s pre-image without pushing onto the global undo ring yet.
+/// Call `.commit()` only AFTER the write/patch succeeds. Silently skips files > 2 MiB.
+pub fn capture_before_write(path: &Path, label: &str) -> Option<PendingUndo> {
     let (existed, prev_bytes) = match std::fs::metadata(path) {
         Ok(m) if m.is_file() && m.len() <= MAX_BYTES_PER_FILE => {
             match std::fs::read(path) {
                 Ok(b) => (true, b),
-                Err(_) => return,
+                Err(_) => return None,
             }
         }
-        Ok(m) if m.is_file() => return, // > 2 MiB, skip snapshot
+        Ok(m) if m.is_file() => return None, // > 2 MiB, skip snapshot
         _ => (false, Vec::new()),
     };
-
-    let mut st = match state().lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    let id = st.next_id;
-    st.next_id += 1;
-    if st.ring.len() >= MAX_ENTRIES {
-        st.ring.pop_front();
-    }
-    st.ring.push_back(UndoEntry {
-        id,
+    Some(PendingUndo {
         path: path.to_path_buf(),
         existed,
         prev_bytes,
-        ts_ms: now_ms(),
         label: label.to_string(),
-    });
+    })
+}
+
+/// Snapshot `path` before a write or patch. Silently skips files > 2 MiB.
+#[allow(dead_code)]
+pub fn record_before_write(path: &Path, label: &str) {
+    if let Some(pending) = capture_before_write(path, label) {
+        pending.commit();
+    }
 }
 
 /// Revert the most recent `count` recorded file mutations (default 1, max 20).
@@ -197,6 +227,43 @@ mod tests {
         std::fs::write(&f_new, "fresh").unwrap();
         let _ = undo_path(&f_new).unwrap();
         assert!(!f_new.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v089_failed_write_does_not_pollute_undo_ring() {
+        let dir = std::env::temp_dir().join(format!(
+            "wmcp_undo_failed_write_{}",
+            crate::util::rand_token(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes.md");
+        let locked = dir.join("locked.txt");
+        std::fs::write(&notes, "orig-notes").unwrap();
+        std::fs::write(&locked, "locked-body").unwrap();
+
+        // 1) Successful edit commits to undo ring.
+        let p1 = capture_before_write(&notes, "FileSystem.write");
+        std::fs::write(&notes, "edited-notes").unwrap();
+        if let Some(p) = p1 {
+            p.commit();
+        }
+
+        // 2) Failed write drops PendingUndo without committing.
+        let p2 = capture_before_write(&locked, "FileSystem.write");
+        let simulated_write_err: Result<(), &str> = Err("permission denied");
+        if simulated_write_err.is_ok() {
+            if let Some(p) = p2 {
+                p.commit();
+            }
+        }
+
+        // 3) undo_last(1) reverts notes.md cleanly rather than trying to rewrite locked.txt.
+        let msg = undo_last(1).unwrap();
+        assert!(msg.contains("notes.md"), "unexpected undo msg: {msg}");
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "orig-notes");
+        assert_eq!(std::fs::read_to_string(&locked).unwrap(), "locked-body");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -13,7 +13,37 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::durable::{self, AsyncCheckpointWriter, StepCheckpoint, TaskCheckpoint};
+use crate::durable::{
+    self, AsyncCheckpointWriter, IdempotencyDecision, StepCheckpoint, TaskCheckpoint,
+};
+
+fn infer_step_expect_file(step: &Value, tool: &str, args: Option<&Value>) -> Option<String> {
+    if let Some(s) = step
+        .get("expect_file")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_string());
+    }
+    if tool == "FileSystem" {
+        let ag = args.or_else(|| step.get("args"));
+        if let Some(ag) = ag {
+            let mode = ag.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+            if matches!(mode, "write" | "patch" | "write_b64") {
+                if let Some(p) = ag
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(p.to_string());
+                }
+            }
+        }
+    }
+    None
+}
 
 /// Maximum steps accepted in a single Batch call (raised 40 -> 128 for 100-step bursts without client splitting).
 pub(crate) const BATCH_MAX_STEPS: usize = 128;
@@ -4291,19 +4321,29 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             }
                             if save_as.is_none() {
                                 if let Some(ref ik) = idem_key {
-                                    if let Some(prev) = durable::check_idempotency(&st.cfg.dir, ik) {
-                                        completed += 1;
-                                        skipped_idem += 1;
-                                        lines[idx] = format!(
-                                            "[{} w{wtag}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
-                                            idx + 1,
-                                            prev.completed_at,
-                                            prev.summary
-                                        );
-                                        sched.pop_for_pushdown(&[idx]);
-                                        sched.mark_completed(idx);
-                                        launched_any = true;
-                                        continue;
+                                    let ef = infer_step_expect_file(step, &tool, None);
+                                    match durable::evaluate_and_reconcile_idempotency(
+                                        &st.cfg.dir,
+                                        ik,
+                                        ef.as_deref(),
+                                    ) {
+                                        IdempotencyDecision::Proceed => {}
+                                        IdempotencyDecision::SkipCompleted(prev)
+                                        | IdempotencyDecision::SkipReconciled(prev)
+                                        | IdempotencyDecision::SkipInFlightUnreconciled(prev) => {
+                                            completed += 1;
+                                            skipped_idem += 1;
+                                            lines[idx] = format!(
+                                                "[{} w{wtag}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
+                                                idx + 1,
+                                                prev.completed_at,
+                                                prev.summary
+                                            );
+                                            sched.pop_for_pushdown(&[idx]);
+                                            sched.mark_completed(idx);
+                                            launched_any = true;
+                                            continue;
+                                        }
                                     }
                                 }
                             }
@@ -4415,20 +4455,30 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             }
                         }
                     }
+                    let step_ef = infer_step_expect_file(step, &tool, None);
                     if save_as.is_none() {
                         if let Some(ref ik) = idem_key {
-                            if let Some(prev) = durable::check_idempotency(&st.cfg.dir, ik) {
-                                completed += 1;
-                                skipped_idem += 1;
-                                lines[idx] = format!(
-                                    "[{} w{wtag}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
-                                    idx + 1,
-                                    prev.completed_at,
-                                    prev.summary
-                                );
-                                sched.mark_completed(idx);
-                                launched_any = true;
-                                continue;
+                            match durable::evaluate_and_reconcile_idempotency(
+                                &st.cfg.dir,
+                                ik,
+                                step_ef.as_deref(),
+                            ) {
+                                IdempotencyDecision::Proceed => {}
+                                IdempotencyDecision::SkipCompleted(prev)
+                                | IdempotencyDecision::SkipReconciled(prev)
+                                | IdempotencyDecision::SkipInFlightUnreconciled(prev) => {
+                                    completed += 1;
+                                    skipped_idem += 1;
+                                    lines[idx] = format!(
+                                        "[{} w{wtag}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
+                                        idx + 1,
+                                        prev.completed_at,
+                                        prev.summary
+                                    );
+                                    sched.mark_completed(idx);
+                                    launched_any = true;
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -4438,6 +4488,8 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     let mut step_args = prepare_step_args(raw_args, &profile_map, &vars);
                     crate::pilot::from_json::resolve(steps, step, &mut step_args, &vars)
                         .map_err(|e| format!("Step {} not run. {e}. Check earlier effects before retrying", idx+1))?;
+                    let step_ef_resolved =
+                        infer_step_expect_file(step, &tool, Some(&step_args)).or(step_ef);
                     let step_c = step.clone();
                     let st_c = st.clone();
                     let tid_c = task_id.clone();
@@ -4447,6 +4499,16 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         max_chars
                     };
                     crate::client::spawn(&mut join_set,async move {
+                        if let Some(ref ik) = idem_key {
+                            let _ = durable::begin_idempotency_intent_async(
+                                st_c.cfg.dir.clone(),
+                                ik.clone(),
+                                tid_c.clone(),
+                                tool.clone(),
+                                step_ef_resolved.clone(),
+                            )
+                            .await;
+                        }
                         let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, step_max_chars, batch_auto_heal).await;
                         if attempts > 1 && step_err.is_none() {
                             preview = format!("{preview} [recovered after {} retries]", attempts - 1);
@@ -4462,6 +4524,13 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                                 )
                                 .await;
                             }
+                        } else if let Some(ref ik) = idem_key {
+                            let _ = durable::clear_idempotency_if_inflight_async(
+                                st_c.cfg.dir.clone(),
+                                ik.clone(),
+                                step_ef_resolved,
+                            )
+                            .await;
                         }
                         vec![BatchStepOutcome {
                             idx,
@@ -4677,18 +4746,28 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         }
                     }
                     if let Some(ref ik) = idem_key {
-                        if let Some(prev) = durable::check_idempotency(&st.cfg.dir, ik) {
-                            completed += 1;
-                            skipped_idem += 1;
-                            lines[idx] = format!(
-                                "[{}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
-                                idx + 1,
-                                prev.completed_at,
-                                prev.summary
-                            );
-                            sched.pop_for_pushdown(&[idx]);
-                            sched.mark_completed(idx);
-                            continue;
+                        let ef = infer_step_expect_file(step, &tool, None);
+                        match durable::evaluate_and_reconcile_idempotency(
+                            &st.cfg.dir,
+                            ik,
+                            ef.as_deref(),
+                        ) {
+                            IdempotencyDecision::Proceed => {}
+                            IdempotencyDecision::SkipCompleted(prev)
+                            | IdempotencyDecision::SkipReconciled(prev)
+                            | IdempotencyDecision::SkipInFlightUnreconciled(prev) => {
+                                completed += 1;
+                                skipped_idem += 1;
+                                lines[idx] = format!(
+                                    "[{}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
+                                    idx + 1,
+                                    prev.completed_at,
+                                    prev.summary
+                                );
+                                sched.pop_for_pushdown(&[idx]);
+                                sched.mark_completed(idx);
+                                continue;
+                            }
                         }
                     }
 
@@ -4826,19 +4905,29 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         }
                     }
                 }
-                // Idempotency skip check
+                // Idempotency skip check (Two-Phase WAL crash reconciliation)
+                let step_ef = infer_step_expect_file(step, &tool, None);
                 if let Some(ref ik) = idem_key {
-                    if let Some(prev) = durable::check_idempotency(&st.cfg.dir, ik) {
-                        completed += 1;
-                        skipped_idem += 1;
-                        lines[idx] = format!(
-                            "[{}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
-                            idx + 1,
-                            prev.completed_at,
-                            prev.summary
-                        );
-                        sched.mark_completed(idx);
-                        continue;
+                    match durable::evaluate_and_reconcile_idempotency(
+                        &st.cfg.dir,
+                        ik,
+                        step_ef.as_deref(),
+                    ) {
+                        IdempotencyDecision::Proceed => {}
+                        IdempotencyDecision::SkipCompleted(prev)
+                        | IdempotencyDecision::SkipReconciled(prev)
+                        | IdempotencyDecision::SkipInFlightUnreconciled(prev) => {
+                            completed += 1;
+                            skipped_idem += 1;
+                            lines[idx] = format!(
+                                "[{}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
+                                idx + 1,
+                                prev.completed_at,
+                                prev.summary
+                            );
+                            sched.mark_completed(idx);
+                            continue;
+                        }
                     }
                 }
 
@@ -4850,6 +4939,18 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 crate::client::spawn(&mut join_set,async move {
                     let raw_args = step_c.get("args").cloned().unwrap_or_else(|| json!({}));
                     let step_args = prepare_step_args(raw_args, &prof_c, &vars_c);
+                    let step_ef_resolved =
+                        infer_step_expect_file(&step_c, &tool, Some(&step_args)).or(step_ef);
+                    if let Some(ref ik) = idem_key {
+                        let _ = durable::begin_idempotency_intent_async(
+                            st_c.cfg.dir.clone(),
+                            ik.clone(),
+                            tid_c.clone(),
+                            tool.clone(),
+                            step_ef_resolved.clone(),
+                        )
+                        .await;
+                    }
                     let (dt, attempts, step_err, mut preview, raw_text) = execute_step_with_retries(&st_c, &tool, step_args, &step_c, max_chars, batch_auto_heal).await;
                     if attempts > 1 && step_err.is_none() {
                         preview = format!("{preview} [recovered after {} retries]", attempts - 1);
@@ -4865,6 +4966,13 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                             )
                             .await;
                         }
+                    } else if let Some(ref ik) = idem_key {
+                        let _ = durable::clear_idempotency_if_inflight_async(
+                            st_c.cfg.dir.clone(),
+                            ik.clone(),
+                            step_ef_resolved,
+                        )
+                        .await;
                     }
                     vec![BatchStepOutcome {
                         idx,
@@ -5193,13 +5301,30 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 }
             }
 
-            // Idempotency skip check (prevents double-submit even without resume=true)
+            // Idempotency skip check (Two-Phase WAL crash reconciliation: prevents double-submit
+            // even across mid-step OS SIGKILL crashes)
+            let step_ef = infer_step_expect_file(step, tool, None);
             if let Some(ref ik) = idem_key {
-                if let Some(prev) = durable::check_idempotency(&st.cfg.dir, ik) {
+                let decision = durable::evaluate_and_reconcile_idempotency(
+                    &st.cfg.dir,
+                    ik,
+                    step_ef.as_deref(),
+                );
+                let skip_info = match decision {
+                    IdempotencyDecision::Proceed => None,
+                    IdempotencyDecision::SkipCompleted(prev) => Some(("SKIP-IDEMPOTENT", prev)),
+                    IdempotencyDecision::SkipReconciled(prev) => {
+                        Some(("SKIP-IDEMPOTENT-RECONCILED", prev))
+                    }
+                    IdempotencyDecision::SkipInFlightUnreconciled(prev) => {
+                        Some(("SKIP-IDEMPOTENT-INFLIGHT", prev))
+                    }
+                };
+                if let Some((tag, prev)) = skip_info {
                     completed += 1;
                     skipped_idem += 1;
                     lines.push(format!(
-                        "[{}] SKIP-IDEMPOTENT {tool} (key={ik}, done {}): {}",
+                        "[{}] {tag} {tool} (key={ik}, done {}): {}",
                         idx + 1,
                         prev.completed_at,
                         prev.summary
@@ -5221,6 +5346,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                         cp.updated_at = durable::now_iso();
                         if let Some(ref w) = cp_writer {
                             w.enqueue(cp.clone());
+                            w.flush_now();
                         }
                     }
                     idx += 1;
@@ -5297,6 +5423,21 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 .and_then(|v| v.as_str())
                 .unwrap_or(default_on_error);
             let step_auto_heal = step.get("auto_heal").and_then(|v| v.as_bool()).unwrap_or(batch_auto_heal);
+            let step_ef_resolved =
+                infer_step_expect_file(step, tool, Some(&step_args)).or(step_ef);
+
+            // Persist write-ahead `in_flight` idempotency intent with fsync BEFORE executing
+            // any side effect so an ungraceful OS SIGKILL mid-step can NEVER cause duplicates.
+            if let Some(ref ik) = idem_key {
+                let _ = durable::begin_idempotency_intent_async(
+                    st.cfg.dir.clone(),
+                    ik.clone(),
+                    task_id.clone(),
+                    tool.to_string(),
+                    step_ef_resolved.clone(),
+                )
+                .await;
+            }
 
             let (dt, attempts, step_err, mut preview, raw_text) = tokio::select! {
                 biased;
@@ -5356,6 +5497,14 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     );
                 }
             } else if let Some(err) = step_err {
+                if let Some(ref ik) = idem_key {
+                    let _ = durable::clear_idempotency_if_inflight_async(
+                        st.cfg.dir.clone(),
+                        ik.clone(),
+                        step_ef_resolved.clone(),
+                    )
+                    .await;
+                }
                 lines.push(format!("[{}] FAIL {tool} ({dt}ms): {err}", idx + 1));
                 if batch_narrate {
                     let target_lbl = step
@@ -5421,6 +5570,7 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     let caption = format_step_narration(idx + 1, total_steps, tool, target_lbl, "settled", dt);
                     emit_step_narration(st, &caption);
                 }
+                let had_idem = idem_key.is_some();
                 if let Some(ref ik) = idem_key {
                     let _ = durable::record_idempotency_async(
                         st.cfg.dir.clone(),
@@ -5448,6 +5598,9 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                     cp.updated_at = durable::now_iso();
                     if let Some(ref w) = cp_writer {
                         w.enqueue(cp.clone());
+                        if had_idem {
+                            w.flush_now();
+                        }
                     }
                 }
             }

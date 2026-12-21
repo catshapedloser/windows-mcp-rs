@@ -379,12 +379,13 @@ impl SpeculativeProbeTree {
                 }
                 "FileSystem" => {
                     let action = args
-                        .get("action")
+                        .get("mode")
+                        .or_else(|| args.get("action"))
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .trim()
                         .to_ascii_lowercase();
-                    if matches!(action.as_str(), "read" | "stat" | "list") {
+                    if matches!(action.as_str(), "read" | "stat" | "list" | "info") {
                         let target = args.get("path").and_then(Value::as_str).unwrap_or("");
                         Some(("file_peek", target.to_owned()))
                     } else {

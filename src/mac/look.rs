@@ -539,7 +539,8 @@ pub fn scan_window_visual_labels(rect: CGRect) -> Result<Vec<(String, (i32, i32)
 
 static INFLIGHT_VISION_OCR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const MAX_INFLIGHT_VISION_OCR: usize = 8;
-const DEFAULT_VISION_OCR_TIMEOUT_MS: u64 = 4_000;
+const DEFAULT_VISION_OCR_TIMEOUT_MS: u64 = 10_000;
+const VISION_OCR_RECOVERY_GRACE_MS: u64 = 3_500;
 
 struct InflightOcrGuard;
 impl Drop for InflightOcrGuard {
@@ -580,9 +581,48 @@ impl OcrBuffer {
     }
 }
 
-const VISION_OCR_WORKER_DEFAULT_IDLE_MS: i32 = 45_000;
+const VISION_OCR_WORKER_DEFAULT_IDLE_MS: i32 = 180_000;
 const VISION_OCR_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const VISION_OCR_MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+
+/// Detects deleted/stale executable paths left behind on long-lived `--stdio` relays
+/// after an atomic `CircuitPaw Pilot.app` swap (e.g. `.app.old`, `.app.old.6681`, `.prev-`).
+pub(crate) fn is_stale_bundle_exe_path(path: &std::path::Path) -> bool {
+    let s = path.to_string_lossy();
+    s.contains(".app.old") || s.contains(".prev-") || !path.is_file()
+}
+
+/// Resolves a live, executable binary for `--vision-ocr-worker`, falling back cleanly to
+/// the canonical installed `PilotCore` / `mac-mcp-rs` path if `current_exe()` points to a
+/// renamed or unlinked bundle after an atomic upgrade.
+fn resolve_vision_worker_exe() -> Result<std::path::PathBuf, VisionSubprocessError> {
+    if let Ok(cur) = std::env::current_exe() {
+        if !is_stale_bundle_exe_path(&cur) {
+            return Ok(cur);
+        }
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        candidates.push(
+            home.join("Applications")
+                .join("CircuitPaw Pilot.app")
+                .join("Contents")
+                .join("MacOS")
+                .join("PilotCore"),
+        );
+        candidates.push(home.join(".mac-mcp").join("bin").join("mac-mcp-rs"));
+    }
+    candidates.push(std::path::PathBuf::from(
+        "/Applications/CircuitPaw Pilot.app/Contents/MacOS/PilotCore",
+    ));
+    for cand in candidates {
+        if cand.is_file() {
+            return Ok(cand);
+        }
+    }
+    std::env::current_exe()
+        .map_err(|e| VisionSubprocessError::SpawnUnavailable(format!("current_exe failed: {e}")))
+}
 
 #[repr(C)]
 struct PollFd {
@@ -670,7 +710,7 @@ pub fn warm_up_reading() {
     let _ = std::thread::Builder::new().name("ocr-warm".into()).spawn(|| {
         use std::io::Write;
         use std::process::{Command, Stdio};
-        let Ok(exe) = std::env::current_exe() else { return };
+        let Ok(exe) = resolve_vision_worker_exe() else { return };
         let worker = Command::new(exe)
             .arg("--vision-ocr-worker")
             .stdin(Stdio::piped())
@@ -688,11 +728,26 @@ pub fn warm_up_reading() {
 }
 
 /// Have the reader's process up, so the next question is answered quickly. The
-/// process leaves by itself after 45 idle seconds.
+/// process leaves by itself after 180 idle seconds. Never steals the foreground
+/// worker lock from an active `Look` call.
 pub fn keep_reader_ready() {
+    if let Ok(g) = fg_vision_worker().try_lock() {
+        if g.is_some() {
+            return;
+        }
+    } else {
+        return;
+    }
     let _ = std::thread::Builder::new().name("ocr-ready".into()).spawn(|| {
+        if let Ok(g) = fg_vision_worker().try_lock() {
+            if g.is_some() {
+                return;
+            }
+        } else {
+            return;
+        }
         let (width, height, frame) = specimen();
-        let _ = recognize_text_bgra_bounded(&frame, width, height, true, std::time::Duration::from_secs(20));
+        let _ = recognize_text_bgra_bounded(&frame, width, height, false, std::time::Duration::from_secs(10));
     });
 }
 
@@ -981,8 +1036,7 @@ enum VisionSubprocessError {
 
 fn spawn_vision_worker_child(is_micro: bool) -> Result<VisionWorkerChild, VisionSubprocessError> {
     use std::process::{Command, Stdio};
-    let exe = std::env::current_exe()
-        .map_err(|e| VisionSubprocessError::SpawnUnavailable(format!("current_exe failed: {e}")))?;
+    let exe = resolve_vision_worker_exe()?;
     let mut child = Command::new(exe)
         .arg("--vision-ocr-worker")
         .stdin(Stdio::piped())
@@ -1092,6 +1146,8 @@ fn run_ocr_via_subprocess(
             .unwrap_or_else(|e| e.into_inner())
     };
     let reap_epoch = OCR_REAP_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let mut attempt_accurate = accurate;
+    let mut attempt_deadline = deadline;
     for attempt in 0..2 {
         if OCR_REAP_EPOCH.load(std::sync::atomic::Ordering::Acquire) != reap_epoch {
             *guard = None;
@@ -1099,11 +1155,12 @@ fn run_ocr_via_subprocess(
                 "vision-ocr-worker reaped by privacy wipe".into(),
             ));
         }
-        if std::time::Instant::now() >= deadline {
+        if std::time::Instant::now() >= attempt_deadline {
             return Err(VisionSubprocessError::Runtime(
                 "vision-ocr-worker timed out".into(),
             ));
         }
+        let was_warm = guard.is_some();
         if guard.is_none() {
             let child = spawn_vision_worker_child(is_micro)?;
             if OCR_REAP_EPOCH.load(std::sync::atomic::Ordering::Acquire) != reap_epoch {
@@ -1121,8 +1178,8 @@ fn run_ocr_via_subprocess(
             width,
             height,
             stride,
-            accurate,
-            deadline,
+            attempt_accurate,
+            attempt_deadline,
         );
 
         match io_res {
@@ -1149,9 +1206,21 @@ fn run_ocr_via_subprocess(
                         "vision-ocr-worker reaped by privacy wipe".into(),
                     ));
                 }
+                if attempt == 0 && !is_micro && e.kind() == std::io::ErrorKind::TimedOut {
+                    // Wedged warm worker or accurate=true stall under heavy CPU/swap load:
+                    // respawn fresh worker once and fall back to fast Vision OCR with bounded grace.
+                    if attempt_accurate || was_warm {
+                        attempt_accurate = false;
+                        let now = std::time::Instant::now();
+                        let rem = attempt_deadline.saturating_duration_since(now);
+                        attempt_deadline = now
+                            + rem.max(std::time::Duration::from_millis(VISION_OCR_RECOVERY_GRACE_MS));
+                        continue;
+                    }
+                }
                 if e.kind() == std::io::ErrorKind::TimedOut
                     || attempt == 1
-                    || std::time::Instant::now() >= deadline
+                    || std::time::Instant::now() >= attempt_deadline
                 {
                     return Err(VisionSubprocessError::Runtime(format!(
                         "vision-ocr-worker IPC failed: {e}"
@@ -1273,11 +1342,12 @@ fn dispatch_ocr_pool_job(
     vision_ocr_fg_pool_tx()
         .try_send(job)
         .map_err(|_| "Apple Vision OCR fg queue full (bounded fast-fail)".to_string())?;
-    match reply_rx.recv_timeout(timeout) {
+    let recv_budget = timeout + std::time::Duration::from_millis(VISION_OCR_RECOVERY_GRACE_MS + 500);
+    match reply_rx.recv_timeout(recv_budget) {
         Ok(res) => res,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
             "Apple Vision OCR timed out after {}ms under CPU load (bounded fast-fail)",
-            timeout.as_millis()
+            recv_budget.as_millis()
         )),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             Err("Apple Vision OCR fg worker exited unexpectedly".into())
@@ -2689,5 +2759,30 @@ mod w19_look_ocr_tests {
         let src = include_str!("look.rs");
         assert!(src.contains("vision-ocr-worker reaped by privacy wipe"));
         assert!(src.contains("vision-ocr-worker failed (status="));
+    }
+
+    #[test]
+    fn test_v089_bug486_stale_exe_detection_and_recovery_budgets() {
+        assert!(DEFAULT_VISION_OCR_TIMEOUT_MS >= 10_000);
+        assert!(VISION_OCR_WORKER_DEFAULT_IDLE_MS >= 180_000);
+        assert!(is_stale_bundle_exe_path(std::path::Path::new(
+            "/Applications/CircuitPaw Pilot.app.old/Contents/MacOS/PilotCore"
+        )));
+        assert!(is_stale_bundle_exe_path(std::path::Path::new(
+            "/Applications/CircuitPaw Pilot.app.old.6681/Contents/MacOS/PilotCore"
+        )));
+        assert!(is_stale_bundle_exe_path(std::path::Path::new(
+            "/Applications/CircuitPaw Pilot.app.prev-6688/Contents/MacOS/PilotCore"
+        )));
+        assert!(is_stale_bundle_exe_path(std::path::Path::new(
+            "/nonexistent/path/PilotCore"
+        )));
+        if let Ok(cur) = std::env::current_exe() {
+            assert!(
+                !is_stale_bundle_exe_path(&cur),
+                "current live test binary must not be marked stale: {}",
+                cur.display()
+            );
+        }
     }
 }

@@ -167,8 +167,19 @@ pub async fn get_spoke_status(
         return resp;
     }
     let hub_connected = st.hub.is_some();
-    let card = crate::pilot::spoke_status::collect_live_spoke_card(true, hub_connected, None);
-    (StatusCode::OK, Json(card)).into_response()
+    let card = tokio::task::spawn_blocking(move || {
+        crate::pilot::spoke_status::collect_live_spoke_card(true, hub_connected, None)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        crate::pilot::spoke_status::collect_live_spoke_card(true, hub_connected, None)
+    });
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(card),
+    )
+        .into_response()
 }
 
 pub async fn get_local_models(
@@ -179,8 +190,17 @@ pub async fn get_local_models(
     if let Err(resp) = check_ui_auth(&st, &headers, addr, false) {
         return resp;
     }
-    let inv = crate::pilot::local_models::collect_live_local_inventory(None);
-    (StatusCode::OK, Json(inv)).into_response()
+    let inv = crate::pilot::local_models::collect_live_local_inventory_nonblocking(
+        None,
+        Duration::from_millis(1_500),
+    )
+    .await;
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(inv),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -6133,6 +6153,23 @@ pub async fn local_only(
     if !peer.ip().is_loopback() || !host_ok || proxied {
         return (StatusCode::FORBIDDEN, "the /ui dashboard is only available on this computer (http://127.0.0.1:<port>/ui)").into_response();
     }
+    // Enforce CSRF Origin guard for mutating methods BEFORE Axum runs body/Json<T> extractors
+    // so cross-origin POSTs with empty or malformed JSON still fail closed with 403, not 422/400.
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    ) {
+        if let Some(orig) = hd.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+            if !is_origin_allowed_str(orig, None) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(json!({"error": "Cross-origin request blocked by CSRF guard"})),
+                )
+                    .into_response();
+            }
+        }
+    }
     next.run(req).await
 }
 
@@ -6849,6 +6886,73 @@ mod w29_ui_tests {
         assert!(UI_HTML.contains("return { ok: false, error: errMsg };"));
         assert!(UI_HTML.contains("function renderFlightPlanBannerTick()"));
         assert!(UI_HTML.contains("setInterval(renderFlightPlanBannerTick, 1000)"));
+    }
+
+    #[tokio::test]
+    async fn test_v089_local_only_csrf_origin_rejects_before_json_body_extraction() {
+        use axum::routing::post;
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StrictBody {
+            _required_field: String,
+        }
+
+        async fn dummy_post(Json(_b): Json<StrictBody>) -> StatusCode {
+            StatusCode::OK
+        }
+
+        let app = axum::Router::new()
+            .route("/ui/test-post", post(dummy_post))
+            .layer(axum::middleware::from_fn(local_only));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://127.0.0.1:{}/ui/test-post", addr.port());
+
+        // Cross-origin POST with `{}` (would be 422 if Json extractor ran first) MUST return 403.
+        let r_empty = client
+            .post(&url)
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_empty.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Cross-origin POST with malformed JSON MUST ALSO return 403, not 400.
+        let r_bad = client
+            .post(&url)
+            .header(header::ORIGIN, "https://evil.example")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{not-valid-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bad.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // Loopback Origin with `{}` proceeds past CSRF and hits strict Json extraction (422).
+        let r_local = client
+            .post(&url)
+            .header(header::ORIGIN, format!("http://127.0.0.1:{}", addr.port()))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_local.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+
+        srv.abort();
     }
 
 }
