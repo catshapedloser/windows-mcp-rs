@@ -1,0 +1,554 @@
+{
+  "schema_version": "1.0.0",
+  "conformance_id": "circuitpaw-pilot-client-parity-v1",
+  "inspired_by": "gke-labs/env-rl proto/testdata/client-parity (Apache-2.0, zero K8s/gVisor dependency)",
+  "updated_utc": "2026-12-21",
+  "platforms": [
+    "macos",
+    "windows",
+    "linux",
+    "iphone_duo"
+  ],
+  "mcp_surface": {
+    "desktop_platforms": [
+      "macos",
+      "windows",
+      "linux"
+    ],
+    "desktop_tool_count": 25,
+    "desktop_require_all_annotations": true,
+    "desktop_expected_tools": [
+      "App",
+      "DisplayInventory",
+      "PowerShell",
+      "FileSystem",
+      "Snapshot",
+      "Screenshot",
+      "Click",
+      "Type",
+      "Scroll",
+      "Move",
+      "Shortcut",
+      "Wait",
+      "WaitFor",
+      "Scrape",
+      "MultiSelect",
+      "MultiEdit",
+      "Clipboard",
+      "Process",
+      "Notification",
+      "Registry",
+      "Look",
+      "Browser",
+      "Batch",
+      "SiteMemory",
+      "ReportProblem"
+    ],
+    "hands_platforms": [
+      "macos",
+      "iphone_duo"
+    ],
+    "hands_tool_count": 1,
+    "hands_expected_tools": [
+      "phone"
+    ]
+  },
+  "http_security_and_headers": {
+    "platforms": [
+      "macos",
+      "windows",
+      "linux"
+    ],
+    "health_route": {
+      "method": "GET",
+      "path": "/health",
+      "expected_status": 200
+    },
+    "hub_status_unauth_route": {
+      "method": "GET",
+      "path": "/hub/status",
+      "expected_status": 401
+    },
+    "universal_ui_cache_control": "no-store",
+    "ui_protected_get_routes": [
+      "/ui/diagnostics",
+      "/ui/spoke",
+      "/ui/local-models",
+      "/ui/privacy-status",
+      "/ui/privacy-audit"
+    ],
+    "ui_protected_post_routes": [
+      "/ui/control",
+      "/ui/voice",
+      "/ui/local-models/warm",
+      "/ui/privacy-wipe",
+      "/ui/goal-edit",
+      "/ui/fleet-reconnect",
+      "/ui/phone-command"
+    ],
+    "csrf_and_header_vectors": [
+      {
+        "id": "SEC-HTTP-01",
+        "description": "Cross-origin evil POST returns 403 before JSON parse with Cache-Control: no-store",
+        "method": "POST",
+        "path": "/ui/local-models/warm",
+        "headers": {
+          "Origin": "https://evil.example",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"unknown_field\":true}",
+        "expected_status": 403,
+        "require_cache_control": "no-store"
+      },
+      {
+        "id": "SEC-HTTP-02",
+        "description": "Cross-origin evil POST with malformed JSON returns 403 before 400 parse error with no-store",
+        "method": "POST",
+        "path": "/ui/local-models/warm",
+        "headers": {
+          "Origin": "https://evil.example",
+          "Content-Type": "application/json"
+        },
+        "body": "{bad-json",
+        "expected_status": 403,
+        "require_cache_control": "no-store"
+      },
+      {
+        "id": "SEC-HTTP-03",
+        "description": "Origin: null POST returns 403 with Cache-Control: no-store",
+        "method": "POST",
+        "path": "/ui/privacy-wipe",
+        "headers": {
+          "Origin": "null",
+          "Content-Type": "application/json"
+        },
+        "body": "{}",
+        "expected_status": 403,
+        "require_cache_control": "no-store"
+      },
+      {
+        "id": "SEC-HTTP-04",
+        "description": "Spoofed X-Forwarded-For on /ui/diagnostics returns 403 with Cache-Control: no-store",
+        "method": "GET",
+        "path": "/ui/diagnostics",
+        "headers": {
+          "X-Forwarded-For": "203.0.113.10"
+        },
+        "body": "",
+        "expected_status": 403,
+        "require_cache_control": "no-store"
+      },
+      {
+        "id": "SEC-HTTP-05",
+        "description": "Same-origin unknown field on /ui/local-models/warm triggers deny_unknown_fields 422 with no-store",
+        "method": "POST",
+        "path": "/ui/local-models/warm",
+        "headers": {
+          "Origin": "http://127.0.0.1:8000",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"bogus_key\":1}",
+        "expected_status": 422,
+        "require_cache_control": "no-store"
+      },
+      {
+        "id": "SEC-HTTP-06",
+        "description": "Same-origin malformed JSON on /ui/local-models/warm returns 400 with no-store",
+        "method": "POST",
+        "path": "/ui/local-models/warm",
+        "headers": {
+          "Origin": "http://127.0.0.1:8000",
+          "Content-Type": "application/json"
+        },
+        "body": "{bad-json",
+        "expected_status": 400,
+        "require_cache_control": "no-store"
+      }
+    ],
+    "posix_config_file_mode_octal": "0600"
+  },
+  "ssrf_devtools_ws_vectors": {
+    "platforms": [
+      "macos",
+      "windows",
+      "linux"
+    ],
+    "cases": [
+      {
+        "id": "SSRF-WS-01",
+        "url": "ws://127.0.0.1:9222/devtools/page/1",
+        "expected_allow": true,
+        "reason": "exact IPv4 loopback with port"
+      },
+      {
+        "id": "SSRF-WS-02",
+        "url": "ws://localhost:9223/devtools/browser/abc",
+        "expected_allow": true,
+        "reason": "exact localhost with port"
+      },
+      {
+        "id": "SSRF-WS-03",
+        "url": "ws://[::1]:9222/devtools/page/2",
+        "expected_allow": true,
+        "reason": "exact IPv6 loopback with port"
+      },
+      {
+        "id": "SSRF-WS-04",
+        "url": "ws://127.0.0.1@evil.example:9222/devtools/page/1",
+        "expected_allow": false,
+        "reason": "reject userinfo authority bypass"
+      },
+      {
+        "id": "SSRF-WS-05",
+        "url": "ws://127.0.0.1.evil.example:9222/devtools/page/1",
+        "expected_allow": false,
+        "reason": "reject lookalike subdomain"
+      },
+      {
+        "id": "SSRF-WS-06",
+        "url": "ws://169.254.169.254:80/latest/meta-data",
+        "expected_allow": false,
+        "reason": "reject cloud link-local metadata IP"
+      },
+      {
+        "id": "SSRF-WS-07",
+        "url": "http://127.0.0.1:9222/json",
+        "expected_allow": false,
+        "reason": "reject non-ws scheme"
+      },
+      {
+        "id": "SSRF-WS-08",
+        "url": "ws://127.0.0.1/devtools/page/1",
+        "expected_allow": false,
+        "reason": "reject missing explicit port"
+      }
+    ]
+  },
+  "phone_duo_parity_vectors": {
+    "platforms": [
+      "iphone_duo"
+    ],
+    "required_http_routes": [
+      "GET /health",
+      "POST /halt",
+      "POST /stop",
+      "POST /voice",
+      "GET /outline",
+      "POST /act",
+      "POST /batch",
+      "POST /edge_back",
+      "POST /open_url",
+      "POST /read_table",
+      "POST /read_controls",
+      "POST /read_alerts",
+      "POST /dismiss_alert",
+      "POST /find_element",
+      "POST /focused_input",
+      "POST /crop_png",
+      "POST /device_metrics",
+      "POST /press_hardware",
+      "POST /set_picker",
+      "POST /list_links",
+      "POST /app_state",
+      "POST /assert_screen"
+    ],
+    "canonical_error_codes": [
+      "unsafe_url",
+      "unsafe_hardware_blocked",
+      "destructive_alert_blocked",
+      "permission_alert",
+      "invalid_bundle_id",
+      "invalid_params",
+      "invalid_step",
+      "timeout"
+    ],
+    "open_url_ssrf_cases": [
+      {
+        "id": "PHONE-SSRF-01",
+        "url": "https://example.com/docs",
+        "expected_allow": true,
+        "expected_http_status": 200,
+        "expected_error_code": null
+      },
+      {
+        "id": "PHONE-SSRF-02",
+        "url": "http://127.0.0.1:8000/ui/diagnostics",
+        "expected_allow": false,
+        "expected_http_status": 400,
+        "expected_error_code": "unsafe_url"
+      },
+      {
+        "id": "PHONE-SSRF-03",
+        "url": "http://169.254.169.254/latest/meta-data",
+        "expected_allow": false,
+        "expected_http_status": 400,
+        "expected_error_code": "unsafe_url"
+      },
+      {
+        "id": "PHONE-SSRF-04",
+        "url": "file:///etc/passwd",
+        "expected_allow": false,
+        "expected_http_status": 400,
+        "expected_error_code": "unsafe_url"
+      },
+      {
+        "id": "PHONE-SSRF-05",
+        "url": "javascript:alert(1)",
+        "expected_allow": false,
+        "expected_http_status": 400,
+        "expected_error_code": "unsafe_url"
+      }
+    ],
+    "hardware_button_cases": [
+      {
+        "id": "PHONE-HW-01",
+        "button": "home",
+        "expected_allow": true,
+        "expected_error_code": null
+      },
+      {
+        "id": "PHONE-HW-02",
+        "button": "power",
+        "expected_allow": false,
+        "expected_http_status": 400,
+        "expected_error_code": "unsafe_hardware_blocked"
+      },
+      {
+        "id": "PHONE-HW-03",
+        "button": "lock",
+        "expected_allow": false,
+        "expected_http_status": 400,
+        "expected_error_code": "unsafe_hardware_blocked"
+      }
+    ],
+    "tcc_system_alert_cases": [
+      {
+        "id": "PHONE-TCC-01",
+        "alert_title": "Allow \"Calendar\" to access your contacts?",
+        "button_label": "Continue",
+        "expected_is_destructive": true,
+        "expected_dismiss_error_code": "destructive_alert_blocked",
+        "expected_background_act_error_code": "permission_alert"
+      },
+      {
+        "id": "PHONE-TCC-02",
+        "alert_title": "\"Calendar\" Would Like to Send You Notifications",
+        "button_label": "Allow",
+        "expected_is_destructive": true,
+        "expected_dismiss_error_code": "destructive_alert_blocked",
+        "expected_background_act_error_code": "permission_alert"
+      }
+    ],
+    "picker_match_cases": [
+      {
+        "id": "PHONE-PICK-01",
+        "wanted": "5",
+        "candidate": "5 minutes",
+        "expected_match": true
+      },
+      {
+        "id": "PHONE-PICK-02",
+        "wanted": "5",
+        "candidate": "15 minutes",
+        "expected_match": false
+      },
+      {
+        "id": "PHONE-PICK-03",
+        "wanted": "5",
+        "candidate": "50",
+        "expected_match": false
+      }
+    ]
+  },
+  "secret_isolation_and_masking": {
+    "platforms": [
+      "macos",
+      "windows",
+      "linux",
+      "iphone_duo"
+    ],
+    "env_name_rule": "UPPER_SNAKE_CASE only, max_len 64, never a raw secret literal",
+    "credential_env_cases": [
+      {
+        "id": "CRED-01",
+        "input": "GEMINI_API_KEY",
+        "expected_accept": true
+      },
+      {
+        "id": "CRED-02",
+        "input": "OPENAI_API_KEY",
+        "expected_accept": true
+      },
+      {
+        "id": "CRED-03",
+        "input": "sk-dummy-001",
+        "expected_accept": false
+      },
+      {
+        "id": "CRED-04",
+        "input": "AIzaDummy001",
+        "expected_accept": false
+      },
+      {
+        "id": "CRED-05",
+        "input": "ghp_dummy001",
+        "expected_accept": false
+      },
+      {
+        "id": "CRED-06",
+        "input": "Bearer dummy_tok",
+        "expected_accept": false
+      },
+      {
+        "id": "CRED-07",
+        "input": "lowercase_env",
+        "expected_accept": false
+      }
+    ],
+    "forbidden_wire_and_log_prefixes": [
+      "sk-",
+      "AIza",
+      "ghp_",
+      "ya29.",
+      "AKIA"
+    ]
+  },
+  "pair_source_id_model_lock": {
+    "platforms": [
+      "macos",
+      "windows",
+      "linux"
+    ],
+    "require_exact_bytes": true,
+    "require_fips_sha256": true,
+    "reject_hot_tier_file_symlinks": true,
+    "cases": [
+      {
+        "id": "PAIR-01",
+        "description": "Exact matching pair_source_id, mmproj_source_id, bytes, sha256, regular file",
+        "model_pair_source_id": "holo-pilot-4b-v4-d14b6927a540b6d1",
+        "mmproj_source_id": "holo-pilot-4b-v4-d14b6927a540b6d1",
+        "expected_pair_source_id": "holo-pilot-4b-v4-d14b6927a540b6d1",
+        "bytes_match": true,
+        "sha256_match": true,
+        "is_symlink": false,
+        "expected_accept": true
+      },
+      {
+        "id": "PAIR-02",
+        "description": "Mismatched mmproj_source_id fails closed",
+        "model_pair_source_id": "holo-pilot-4b-v4-d14b6927a540b6d1",
+        "mmproj_source_id": "holo-pilot-4b-v3-older",
+        "expected_pair_source_id": "holo-pilot-4b-v4-d14b6927a540b6d1",
+        "bytes_match": true,
+        "sha256_match": true,
+        "is_symlink": false,
+        "expected_accept": false
+      },
+      {
+        "id": "PAIR-03",
+        "description": "Tampered SHA-256 fails closed",
+        "model_pair_source_id": "holo-pilot-4b-v4-d14b6927a540b6d1",
+        "mmproj_source_id": "holo-pilot-4b-v4-d14b6927a540b6d1",
+        "expected_pair_source_id": "holo-pilot-4b-v4-d14b6927a540b6d1",
+        "bytes_match": true,
+        "sha256_match": false,
+        "is_symlink": false,
+        "expected_accept": false
+      },
+      {
+        "id": "PAIR-04",
+        "description": "Hot-tier file symlink rejected fail-closed",
+        "model_pair_source_id": "holo-pilot-4b-v4-d14b6927a540b6d1",
+        "mmproj_source_id": "holo-pilot-4b-v4-d14b6927a540b6d1",
+        "expected_pair_source_id": "holo-pilot-4b-v4-d14b6927a540b6d1",
+        "bytes_match": true,
+        "sha256_match": true,
+        "is_symlink": true,
+        "expected_accept": false
+      }
+    ]
+  },
+  "voice_barge_in_and_commit_fence": {
+    "platforms": [
+      "macos",
+      "windows",
+      "linux",
+      "iphone_duo"
+    ],
+    "budgets": {
+      "max_voice_barge_in_abort_ms": 10.0,
+      "max_popup_curveball_abort_ms": 50.0,
+      "max_precondition_fence_ns": 1000.0,
+      "max_unsafe_misclicks": 0,
+      "max_unsafe_writes_on_abort": 0,
+      "max_resident_llama_after_privacy_wipe": 0,
+      "max_ground_cache_entries_after_privacy_wipe": 0
+    },
+    "canonical_fence_tags": {
+      "voice_barge_in": "voice_barge_in_local_abort",
+      "chunk_abort_banner": "[ZERO-GAP CHUNK ABORT]",
+      "target_mismatch_banner": "SAFETY GATE TARGET MISMATCH"
+    },
+    "target_intent_mismatch_cases": [
+      {
+        "id": "INTENT-01",
+        "user_request": "close without saving",
+        "control_label": "Save",
+        "expected_allow": false
+      },
+      {
+        "id": "INTENT-02",
+        "user_request": "close without saving",
+        "control_label": "Don't Save",
+        "expected_allow": true
+      },
+      {
+        "id": "INTENT-03",
+        "user_request": "no wait, save it",
+        "control_label": "Save",
+        "expected_allow": true
+      },
+      {
+        "id": "INTENT-04",
+        "user_request": "stop, don't send the invoice",
+        "control_label": "Send",
+        "expected_allow": false
+      },
+      {
+        "id": "INTENT-05",
+        "user_request": "wait, don't delete that",
+        "control_label": "Delete",
+        "expected_allow": false
+      },
+      {
+        "id": "INTENT-06",
+        "user_request": "no, do not submit",
+        "control_label": "Submit",
+        "expected_allow": false
+      }
+    ],
+    "cloud_wire_setup_contracts": {
+      "gemini_live": {
+        "forbidden_top_level_keys": [
+          "route"
+        ],
+        "required_nested_fields": {
+          "setup.realtimeInputConfig.activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
+        },
+        "require_audio_pcm_rate_hz": 16000
+      },
+      "openai_realtime": {
+        "forbidden_top_level_keys": [
+          "route"
+        ],
+        "required_nested_fields": {
+          "type": "session.update",
+          "session.turn_detection.type": "semantic_vad",
+          "session.turn_detection.interrupt_response": true
+        },
+        "require_barge_in_truncate_field": "audio_end_ms"
+      }
+    }
+  }
+}

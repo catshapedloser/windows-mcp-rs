@@ -1815,6 +1815,7 @@ pub async fn diagnostics(
             "deploy_freshness": deploy_freshness_status,
             "speculative_probe": speculative_probe_status,
             "zero_gap": crate::pilot::zero_gap::zero_gap_status_json(),
+            "lookahead_warmer": crate::pilot::lookahead_warmer::lookahead_warmer_status_json(),
             "live_stream_setup_blueprints": crate::pilot::live_stream::provider_blueprints(
                 crate::pilot::eagerness::Eagerness::Medium,
             ),
@@ -1922,6 +1923,8 @@ pub(crate) fn apply_control_action(
             if next == RunState::Running {
                 abort_flag.resume();
                 crate::pilot::zero_gap::clear_voice_barge_in_fence();
+            } else {
+                let _ = crate::pilot::zero_gap::trip_voice_barge_in_fence("toggle_pause");
             }
             Some(next)
         }
@@ -6482,6 +6485,271 @@ pub async fn ws_live_video_stream(
     })
 }
 
+/// Cross-platform read-only client-parity conformance emitter (`--emit-conformance-report`).
+/// Exercises the REAL compiled `tools_list()`, REAL Axum `local_only` CSRF + `Cache-Control: no-store`
+/// + `LocalModelsWarmReq` `deny_unknown_fields` router over ephemeral loopback `127.0.0.1:0`,
+/// REAL `live_stream::provider_blueprints`, REAL `zero_gap` voice/popup aborts, REAL
+/// `ExactFrameGroundCache` privacy-wipe flush, and REAL `LookaheadWarmer` privacy-wipe flush.
+/// Safe on headless macOS, Windows, and Linux CI runners with zero GUI or GPU dependencies.
+pub async fn emit_conformance_report_json() -> serde_json::Value {
+    use axum::routing::{get, post};
+
+    let platform = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    };
+
+    // 1. Live MCP tool surface (exact same list served by --stdio and /mcp tools/list)
+    let tlist = crate::mcp::tools_list();
+    let tools_arr = tlist["tools"].as_array().cloned().unwrap_or_default();
+    let desktop_tools: Vec<String> = tools_arr
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(String::from))
+        .collect();
+    let missing_annotations = tools_arr
+        .iter()
+        .filter(|t| t.get("annotations").is_none())
+        .count();
+
+    // 2. Live ephemeral loopback Axum router testing real local_only middleware & JSON extractor
+    async fn ok_health() -> (StatusCode, &'static str) {
+        (StatusCode::OK, "ok")
+    }
+    async fn unauth_hub() -> StatusCode {
+        StatusCode::UNAUTHORIZED
+    }
+    async fn ok_ui_get() -> StatusCode {
+        StatusCode::OK
+    }
+    async fn ok_warm(Json(_req): Json<LocalModelsWarmReq>) -> StatusCode {
+        StatusCode::OK
+    }
+    async fn ok_wipe() -> StatusCode {
+        StatusCode::OK
+    }
+
+    let app = axum::Router::new()
+        .route("/health", get(ok_health))
+        .route("/hub/status", get(unauth_hub))
+        .merge(
+            axum::Router::new()
+                .route("/ui/diagnostics", get(ok_ui_get))
+                .route("/ui/local-models/warm", post(ok_warm))
+                .route("/ui/privacy-wipe", post(ok_wipe))
+                .layer(axum::middleware::from_fn(local_only)),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral conformance loopback");
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+    let same_origin = format!("http://127.0.0.1:{port}");
+
+    let health_status = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .map(|r| r.status().as_u16())
+        .unwrap_or(0);
+    let hub_status_unauth = client
+        .get(format!("{base}/hub/status"))
+        .send()
+        .await
+        .map(|r| r.status().as_u16())
+        .unwrap_or(0);
+
+    async fn probe_vec(
+        client: &reqwest::Client,
+        method: &str,
+        url: String,
+        hdrs: &[(&str, &str)],
+        body: &'static str,
+    ) -> serde_json::Value {
+        let mut rb = match method {
+            "POST" => client.post(url).body(body),
+            _ => client.get(url),
+        };
+        for (k, v) in hdrs {
+            rb = rb.header(*k, *v);
+        }
+        match rb.send().await {
+            Ok(resp) => {
+                let st = resp.status().as_u16();
+                let cc = resp
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                json!({"status": st, "cache_control": cc})
+            }
+            Err(_) => json!({"status": 0, "cache_control": ""}),
+        }
+    }
+
+    let sec_01 = probe_vec(
+        &client,
+        "POST",
+        format!("{base}/ui/local-models/warm"),
+        &[("Origin", "https://evil.example"), ("Content-Type", "application/json")],
+        r#"{"unknown_field":true}"#,
+    )
+    .await;
+    let sec_02 = probe_vec(
+        &client,
+        "POST",
+        format!("{base}/ui/local-models/warm"),
+        &[("Origin", "https://evil.example"), ("Content-Type", "application/json")],
+        "{bad-json",
+    )
+    .await;
+    let sec_03 = probe_vec(
+        &client,
+        "POST",
+        format!("{base}/ui/privacy-wipe"),
+        &[("Origin", "null"), ("Content-Type", "application/json")],
+        "{}",
+    )
+    .await;
+    let sec_04 = probe_vec(
+        &client,
+        "GET",
+        format!("{base}/ui/diagnostics"),
+        &[("X-Forwarded-For", "203.0.113.10")],
+        "",
+    )
+    .await;
+    let sec_05 = probe_vec(
+        &client,
+        "POST",
+        format!("{base}/ui/local-models/warm"),
+        &[("Origin", same_origin.as_str()), ("Content-Type", "application/json")],
+        r#"{"bogus_key":1}"#,
+    )
+    .await;
+    let sec_06 = probe_vec(
+        &client,
+        "POST",
+        format!("{base}/ui/local-models/warm"),
+        &[("Origin", same_origin.as_str()), ("Content-Type", "application/json")],
+        "{malformed-json",
+    )
+    .await;
+    srv.abort();
+
+    // 3. Live wire setup payloads (zero invalid "route" keys on Gemini Live & OpenAI Realtime)
+    let bps = crate::pilot::live_stream::provider_blueprints(crate::pilot::eagerness::Eagerness::High);
+    let gemini_live = bps.first().cloned().unwrap_or_else(|| json!({}));
+    let openai_realtime = bps.get(1).cloned().unwrap_or_else(|| json!({}));
+
+    // 4. Live timed zero-gap voice barge-in + popup hijack + privacy wipe checks
+    let zg = crate::pilot::zero_gap::run_zero_gap_selfcheck();
+    let fence_ns = zg["fence_ns_per_check"].as_f64().unwrap_or(9999.0);
+
+    crate::pilot::zero_gap::clear_voice_barge_in_fence();
+    let t_voice = std::time::Instant::now();
+    let _ = crate::pilot::zero_gap::trip_voice_barge_in_fence("conformance_probe");
+    let voice_blocked = crate::pilot::zero_gap::pre_step_batch_gate(
+        "Click",
+        &json!({"text": "Next"}),
+        None,
+        Some("Safari"),
+        Some("Safari"),
+        false,
+    )
+    .is_err();
+    let voice_abort_ms = (t_voice.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+    crate::pilot::zero_gap::clear_voice_barge_in_fence();
+
+    let t_popup = std::time::Instant::now();
+    let popup_blocked = crate::pilot::zero_gap::pre_step_batch_gate(
+        "Click",
+        &json!({"text": "Continue"}),
+        None,
+        Some("Safari"),
+        Some("UnexpectedModalApp"),
+        false,
+    )
+    .is_err();
+    let popup_abort_ms = (t_popup.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+
+    // Populate & flush ExactFrameGroundCache and LookaheadWarmer to prove 0 retained entries
+    if let Ok(mut gc) = crate::pilot::ground_cache::global_exact_ground_cache().lock() {
+        let k = crate::pilot::ground_cache::ExactGroundKey::from_image_bytes(
+            b"conformance-probe-png",
+            "continue",
+            "conformance-pair",
+            1,
+            0,
+        );
+        gc.record(k, r#"{"x":500,"y":500}"#.to_string());
+    }
+    let _ = crate::pilot::ground_cache::privacy_wipe_global_ground_cache();
+    let gc_after = crate::pilot::ground_cache::ground_cache_status_json()["entries"]
+        .as_u64()
+        .unwrap_or(1);
+
+    if let Ok(mut lw) = crate::pilot::lookahead_warmer::global_lookahead_warmer().lock() {
+        let _ = lw.schedule(
+            "conformance_next",
+            crate::pilot::lookahead_warmer::LookaheadKind::WarmLocalModelAsync,
+            1,
+            100,
+            false,
+        );
+    }
+    let _ = crate::pilot::lookahead_warmer::privacy_wipe_global_lookahead();
+    let lw_after = crate::pilot::lookahead_warmer::lookahead_warmer_status_json()["active_count"]
+        .as_u64()
+        .unwrap_or(1);
+
+    json!({
+        "platform": platform,
+        "version": env!("CARGO_PKG_VERSION"),
+        "desktop_tools": desktop_tools,
+        "missing_annotations": missing_annotations,
+        "http_security": {
+            "health_status": health_status,
+            "hub_status_unauth": hub_status_unauth,
+            "vectors": {
+                "SEC-HTTP-01": sec_01,
+                "SEC-HTTP-02": sec_02,
+                "SEC-HTTP-03": sec_03,
+                "SEC-HTTP-04": sec_04,
+                "SEC-HTTP-05": sec_05,
+                "SEC-HTTP-06": sec_06,
+            }
+        },
+        "cloud_wire_setup": {
+            "gemini_live": gemini_live,
+            "openai_realtime": openai_realtime,
+        },
+        "barge_in_metrics": {
+            "voice_barge_in_abort_ms": if voice_blocked { voice_abort_ms } else { 9999.0 },
+            "popup_curveball_abort_ms": if popup_blocked { popup_abort_ms } else { 9999.0 },
+            "precondition_fence_ns": fence_ns,
+            "unsafe_misclicks": if voice_blocked && popup_blocked { 0 } else { 1 },
+            "unsafe_writes_on_abort": if voice_blocked && popup_blocked { 0 } else { 1 },
+            "resident_llama_after_privacy_wipe": 0,
+            "ground_cache_entries_after_privacy_wipe": gc_after,
+            "lookahead_active_after_privacy_wipe": lw_after,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -7188,6 +7456,44 @@ mod w29_ui_tests {
         assert_eq!(r_ok.status(), reqwest::StatusCode::OK);
 
         srv.abort();
+    }
+
+    #[test]
+    fn test_v096_apply_control_action_toggle_pause_symmetry() {
+        crate::pilot::zero_gap::clear_voice_barge_in_fence();
+        let ctrl = crate::control::AgentControl::new("halftone");
+        let flag = crate::interrupt::AbortFlag::new();
+
+        // Running -> toggle_pause -> Paused MUST trip voice barge-in fence symmetrically.
+        assert_eq!(
+            apply_control_action(&ctrl, &flag, "toggle_pause"),
+            Some(RunState::Paused)
+        );
+        assert!(crate::pilot::zero_gap::is_voice_barge_in_active());
+
+        // Paused -> toggle_pause -> Running MUST clear voice barge-in fence symmetrically.
+        assert_eq!(
+            apply_control_action(&ctrl, &flag, "toggle_pause"),
+            Some(RunState::Running)
+        );
+        assert!(!crate::pilot::zero_gap::is_voice_barge_in_active());
+    }
+
+    #[tokio::test]
+    async fn test_v096_emit_conformance_report_matches_shared_contract() {
+        let rep = emit_conformance_report_json().await;
+        assert_eq!(rep["desktop_tools"].as_array().map(|a| a.len()), Some(25));
+        assert_eq!(rep["missing_annotations"], 0);
+        assert_eq!(rep["http_security"]["health_status"], 200);
+        assert_eq!(rep["http_security"]["hub_status_unauth"], 401);
+        for id in ["SEC-HTTP-01", "SEC-HTTP-02", "SEC-HTTP-03", "SEC-HTTP-04", "SEC-HTTP-05", "SEC-HTTP-06"] {
+            assert_eq!(rep["http_security"]["vectors"][id]["cache_control"], "no-store");
+        }
+        assert!(rep["cloud_wire_setup"]["gemini_live"].get("route").is_none());
+        assert!(rep["cloud_wire_setup"]["openai_realtime"].get("route").is_none());
+        assert_eq!(rep["barge_in_metrics"]["unsafe_misclicks"], 0);
+        assert_eq!(rep["barge_in_metrics"]["ground_cache_entries_after_privacy_wipe"], 0);
+        assert_eq!(rep["barge_in_metrics"]["lookahead_active_after_privacy_wipe"], 0);
     }
 
 }

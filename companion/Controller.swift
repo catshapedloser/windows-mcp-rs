@@ -246,31 +246,22 @@ import QuartzCore
         status.menu=menu
     }
     @objc func addClaudeKey(){
-        addKey("Claude",prefix:"sk-ant-",item:"Pilot Claude API key",
-            note:"Claude tasks use your API credit first, then your plan. The key stays in your Keychain.")
+        models.show(.claude,focus:true,focusAPIKey:true)
     }
     @objc func addOpenAIKey(){
-        addKey("OpenAI",prefix:"sk-",item:"Pilot OpenAI API key",
-            note:"ChatGPT tasks use your API credit first, then your plan. What Pilot sees goes to OpenAI under your API data settings. The key stays in your Keychain.")
+        models.show(.codex,focus:true,focusAPIKey:true)
     }
-    /// Asks for an API key and keeps it in the owner's Keychain. It goes to the
-    /// Keychain through the tool's input, so it never shows in a process list.
-    private func addKey(_ name:String,prefix:String,item:String,note:String){
-        let alert=NSAlert()
-        alert.messageText="Add your \(name) API key"
-        alert.informativeText=note
-        let field=NSSecureTextField(frame:.init(x:0,y:0,width:320,height:24))
-        field.placeholderString="\(prefix)…"
-        alert.accessoryView=field
-        alert.window.initialFirstResponder=field
-        alert.addButton(withTitle:"Save");alert.addButton(withTitle:"Cancel")
-        NSApp.activate(ignoringOtherApps:true)
-        guard alert.runModal() == .alertFirstButtonReturn else{return}
-        let key=field.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
-        // Both providers begin with sk-, so a Claude key is kept out of the other box.
-        guard key.hasPrefix(prefix),prefix=="sk-ant-" || !key.hasPrefix("sk-ant-"),
+    /// Saves an API key directly into the owner's Keychain via `/usr/bin/security -i`
+    /// without blocking on a modal dialog or exposing the key in a process list.
+    func saveAPIKey(provider:String,rawKey:String)->(Bool,String){
+        let isClaude = provider == "claude"
+        let name = isClaude ? "Claude" : "OpenAI"
+        let prefix = isClaude ? "sk-ant-" : "sk-"
+        let item = isClaude ? "Pilot Claude API key" : "Pilot OpenAI API key"
+        let key=rawKey.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard key.hasPrefix(prefix), isClaude || !key.hasPrefix("sk-ant-"),
             key.allSatisfy({$0.isASCII && ($0.isLetter || $0.isNumber || $0=="-" || $0=="_")}) else{
-            return update("Not saved","That isn’t a \(name) API key")
+            return (false,"That is not a valid \(name) API key")
         }
         let tool=Process(),input=Pipe()
         tool.executableURL=URL(fileURLWithPath:"/usr/bin/security")
@@ -280,11 +271,36 @@ import QuartzCore
             input.fileHandleForWriting.write(Data("add-generic-password -U -a pilot -s \"\(item)\" -w \(key)\n".utf8))
             try input.fileHandleForWriting.close()
             tool.waitUntilExit()
-        }catch{return update("Not saved","The Keychain could not be opened")}
-        guard tool.terminationStatus==0 else{return update("Not saved","The Keychain refused it")}
-        // A new key deserves a try, whatever the last one did.
+        }catch{return (false,"Could not open Keychain")}
+        guard tool.terminationStatus==0 else{return (false,"Keychain refused to save the key")}
         try? FileManager.default.removeItem(at:PilotWire.directory.appendingPathComponent("openai-dry"))
-        restartEngine()
+        models.refreshReadiness()
+        update("\(name) API key saved","Ready to use")
+        if connected && agent.connected {
+            restartEngine()
+        }
+        return (true,"\(name) API key saved in Keychain")
+    }
+    /// Removes a saved Pilot API key from Keychain without touching any other Keychain entry.
+    func removeAPIKey(provider:String)->(Bool,String){
+        let isClaude = provider == "claude"
+        let name = isClaude ? "Claude" : "OpenAI"
+        let item = isClaude ? "Pilot Claude API key" : "Pilot OpenAI API key"
+        let tool=Process()
+        tool.executableURL=URL(fileURLWithPath:"/usr/bin/security")
+        tool.arguments=["delete-generic-password","-s",item]
+        tool.standardOutput=FileHandle.nullDevice;tool.standardError=FileHandle.nullDevice
+        do{
+            try tool.run()
+            tool.waitUntilExit()
+        }catch{return (false,"Could not open Keychain")}
+        try? FileManager.default.removeItem(at:PilotWire.directory.appendingPathComponent("openai-dry"))
+        models.refreshReadiness()
+        update("\(name) API key removed","Using plan when signed in")
+        if connected && agent.connected {
+            restartEngine()
+        }
+        return (true,"\(name) API key removed")
     }
     /// A running engine picks up a new key only when it connects again.
     private func restartEngine(){

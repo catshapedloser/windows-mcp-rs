@@ -137,6 +137,18 @@ fn main() {
         }
         return;
     }
+    if argv.get(1).map(String::as_str) == Some("--emit-conformance-report") {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime for conformance report");
+        let rep = rt.block_on(ui::emit_conformance_report_json());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+        );
+        return;
+    }
     if argv.get(1).map(String::as_str) == Some("--local-models") {
         let pin = argv.get(2).map(String::as_str);
         let inv = pilot::local_models::collect_live_local_inventory(pin);
@@ -498,8 +510,9 @@ fn main() {
     #[cfg(target_os="macos")]
     if argv.get(1).map(String::as_str)==Some("--claude-engine"){
         let Some(binary)=argv.get(2) else{std::process::exit(2)};
+        let billing=argv.get(3).and_then(|s|pilot::picker::BillingMode::parse(s)).unwrap_or_default();
         let served=tokio::runtime::Builder::new_current_thread().enable_all().build()
-            .and_then(|rt|rt.block_on(pilot::claude::serve(binary.into())));
+            .and_then(|rt|rt.block_on(pilot::claude::serve(binary.into(),billing)));
         if served.is_err(){std::process::exit(3)}
         return
     }
@@ -523,6 +536,11 @@ fn main() {
             Ok(status)=>println!("{status}"),
             Err(msg)=>{eprintln!("{msg}");std::process::exit(2)}
         }
+        return
+    }
+    #[cfg(target_os="macos")]
+    if argv.get(1).map(String::as_str)==Some("--provider-readiness"){
+        println!("{}",pilot::client_setup::provider_readiness());
         return
     }
     #[cfg(target_os="macos")]

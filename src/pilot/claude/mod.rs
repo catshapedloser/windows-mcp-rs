@@ -6,6 +6,7 @@ mod translate;
 pub use translate::offers;
 use translate::{Out, Translator};
 
+use crate::pilot::picker::BillingMode;
 use crate::pilot::wallet;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -63,12 +64,17 @@ struct Session {
     /// Settings sent since the start, and the words of the turn not yet answered.
     sent: Vec<Value>,
     on_credit: bool,
+    billing: BillingMode,
     dry: Option<Instant>,
 }
 
 impl Session {
     fn start(&mut self, binary: &PathBuf, saved: fn() -> Option<String>) -> std::io::Result<Claude> {
-        let key = self.dry.is_none_or(|since| since.elapsed() > DRY).then(saved).flatten();
+        let key = match self.billing {
+            BillingMode::Plan => None,
+            BillingMode::Api => saved(),
+            BillingMode::Auto => self.dry.is_none_or(|since| since.elapsed() > DRY).then(saved).flatten(),
+        };
         self.on_credit = key.is_some();
         start(binary, &self.system, &self.model, &self.effort, key.as_deref())
     }
@@ -148,8 +154,15 @@ async fn line(claude: &mut Option<Claude>) -> std::io::Result<Option<String>> {
 }
 
 /// Runs until the engine hangs up or Claude Code exits.
-pub async fn serve(binary: PathBuf) -> std::io::Result<()> {
-    run(binary, tokio::io::stdin(), tokio::io::stdout(), || wallet::saved(wallet::CLAUDE)).await
+pub async fn serve(binary: PathBuf, billing: BillingMode) -> std::io::Result<()> {
+    run(
+        binary,
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        || wallet::saved(wallet::CLAUDE),
+        billing,
+    )
+    .await
 }
 
 /// Where the models Claude Code last reported are kept: names and efforts, nothing else.
@@ -174,11 +187,12 @@ async fn run(
     asked: impl AsyncRead + Unpin,
     mut answers: impl AsyncWrite + Unpin,
     saved: fn() -> Option<String>,
+    billing: BillingMode,
 ) -> std::io::Result<()> {
     let mut engine = BufReader::new(asked).lines();
     let mut translator = Translator::new().known(known_models());
     let mut claude: Option<Claude> = None;
-    let mut session = Session::default();
+    let mut session = Session { billing, ..Session::default() };
     loop {
         let out = tokio::select! {
             said = engine.next_line() => match said? {
@@ -188,8 +202,9 @@ async fn run(
             said = line(&mut claude) => match said? {
                 Some(said) => {
                     let msg: Value = serde_json::from_str(&said).unwrap_or_default();
-                    // The key cannot pay: ask again on the plan, and the turn carries on.
-                    if session.on_credit && key_cannot_pay(&msg) {
+                    // In Auto mode only, if the API key cannot pay, ask again on the plan.
+                    // In explicit API mode, surface the refusal cleanly instead of falling back to an absent plan.
+                    if session.billing == BillingMode::Auto && session.on_credit && key_cannot_pay(&msg) {
                         session.dry = Some(Instant::now());
                         let mut again = session.start(&binary, saved)?;
                         for value in &session.sent {
@@ -227,7 +242,14 @@ async fn run(
                 Out::Models(list) => keep_models(&list),
                 Out::Launch { system, model, effort } => {
                     let was = claude.is_some().then_some(session.on_credit);
-                    session = Session { system, model, effort, dry: session.dry, ..Session::default() };
+                    session = Session {
+                        system,
+                        model,
+                        effort,
+                        billing,
+                        dry: session.dry,
+                        ..Session::default()
+                    };
                     claude = Some(session.start(&binary, saved)?);
                     // A key that is tried again, or was just saved, changes who pays.
                     if was.is_some_and(|was| was != session.on_credit) {
@@ -289,7 +311,7 @@ done
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (mut ours, theirs) = tokio::io::duplex(1 << 16);
         let (reads, writes) = tokio::io::split(theirs);
-        let running = tokio::spawn(run(fake, reads, writes, || Some("sk-ant-none".into())));
+        let running = tokio::spawn(run(fake, reads, writes, || Some("sk-ant-none".into()), BillingMode::Auto));
         for asked in [
             json!({"id": 1, "method": "thread/start", "params": {"dynamicTools": []}}),
             json!({"id": 2, "method": "turn/start", "params": {"input": [{"type": "text", "text": "go"}]}}),

@@ -171,6 +171,7 @@ pub fn trip_voice_barge_in_fence(_reason: &str) -> u64 {
     global_metrics()
         .barge_in_preemptions
         .fetch_add(1, Ordering::Relaxed);
+    let _ = super::lookahead_warmer::cancel_global_lookahead("voice_barge_in");
     if let Ok(mut tree) = global_speculative_probe().lock() {
         let _ = tree.pivot_and_discard_all();
     }
@@ -470,6 +471,7 @@ pub fn validate_rtc_plan<'a>(
 ) -> Result<&'a RtcPrefetchPlan, &'static str> {
     if plan.produced_at_epoch != live_epoch {
         global_metrics().rtc_stale_drops.fetch_add(1, Ordering::Relaxed);
+        let _ = super::lookahead_warmer::cancel_global_lookahead("rtc_stale_drop");
         if let Ok(mut tree) = global_speculative_probe().lock() {
             let _ = tree.pivot_and_discard_all();
         }
@@ -665,6 +667,7 @@ pub fn pre_step_batch_gate(
             if !app_matches_expected(want_app, got_app) {
                 m.fence_aborts.fetch_add(1, Ordering::Relaxed);
                 let _ = bump_ground_fence_epoch();
+                let _ = super::lookahead_warmer::cancel_global_lookahead("focus_hijacked");
                 if let Ok(mut tree) = global_speculative_probe().lock() {
                     let _ = tree.pivot_and_discard_all();
                 }
@@ -822,6 +825,7 @@ pub fn zero_gap_status_json() -> Value {
         "voice_barge_in_epoch": current_voice_barge_in_epoch(),
         "ground_fence_epoch": current_ground_fence_epoch(),
         "ground_cache": super::ground_cache::ground_cache_status_json(),
+        "lookahead_warmer": super::lookahead_warmer::lookahead_warmer_status_json(),
     })
 }
 

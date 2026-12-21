@@ -181,7 +181,7 @@ pub(super) async fn available(base: &Path) -> Result<Value> {
     if plan_check(base).await?["test_ready"] != true {
         return Err(NOT_INCLUDED);
     }
-    let mut host = tokio::time::timeout(Duration::from_secs(12), Server::open(base, super::super::brain::Brain::ChatGpt))
+    let mut host = tokio::time::timeout(Duration::from_secs(12), Server::open(base, super::super::brain::Brain::ChatGpt, super::super::picker::BillingMode::Plan))
         .await
         .map_err(|_| TIMEOUT)??;
     let mut report = Report::default();

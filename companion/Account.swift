@@ -160,18 +160,27 @@ enum AgentMode:Equatable {
         case "provider_status":
             providers.discovered(self,packet)
         case "choose_agent":
-            if packet["on"] as? Bool==true {enableChat()}else{localOnly()}
+            if diagnostics.enabled && CommandLine.arguments.contains("--model-test") {
+                return true
+            }
+            if packet["on"] as? Bool==true {
+                let pref = packet["preference"] as? [String:Any]
+                if let pref { models.load(["preference": pref]) }
+                enableChat(preference: pref, sendInstruction: packet["instruction"] as? String)
+            } else {
+                localOnly()
+            }
         case "pending_instruction":
             if packet["preference"] != nil{models.load(packet)}
             if let text=packet["instruction"] as? String {providers.present(self,text)}
         case "show_models":
-            let target=(packet["client"] as? String).flatMap(ModelPanel.Provider.init(rawValue:)) ?? .codex
+            let target=(packet["client"] as? String).flatMap(ModelPanel.Provider.fromClient) ?? .codex
             if packet["preference"] != nil {models.load(packet)}
             if !diagnostics.enabled && workSession.phase.available {models.show(target,focus:false)}
             else if diagnostics.enabled {models.chooseProvider(target)}
             if target == .claude,let alias=packet["model"] as? String{
                 models.stageClaude(model:alias,effort:packet["effort"] as? String ?? "")
-                update("Claude Code","Confirm in Models")
+                update("Claude","Confirm in Models")
             }
             if let why=packet["detail"] as? String {update("Models",why)}
         case "selection_error":
@@ -190,14 +199,27 @@ enum AgentMode:Equatable {
             let values=packet["preference"] as? [String:Any]
             let name=values?["model"] as? String ?? ""
             let effort=values?["effort"] as? String ?? ""
-            if packet["confirmed"] as? Bool==true {
+            let billing=values?["billing"] as? String ?? "auto"
+            let provider=values?["provider"] as? String ?? ""
+            if packet["confirmed"] as? Bool==true || values != nil {
                 providers.currentName=models.selectedName
                 if let values,!providers.save(model:values){
-                    models.selectionFailed("Available for this session. Couldn’t save your choice.")
+                    models.selectionFailed("Available for this session. Couldn't save your choice.")
                 }
             }
             if agent.active{return true}
-            update(name.isEmpty ? "Automatic":name,agent.connected ? (effort.isEmpty ? "Next task":"Next task · "+effort):"Say “Use ChatGPT”")
+            let title:String
+            if !name.isEmpty { title = Payer.spoken(name) }
+            else if !provider.isEmpty && provider != "auto" { title = provider.capitalized }
+            else { title = "Automatic" }
+            var tags=[String]()
+            if billing == "api" { tags.append("API key") }
+            else if billing == "plan" { tags.append("Plan") }
+            if !effort.isEmpty { tags.append(effort) }
+            let detail = agent.connected
+                ? (tags.isEmpty ? "Next task" : "Next task - " + tags.joined(separator:" - "))
+                : (tags.isEmpty ? "Connecting..." : tags.joined(separator:" - "))
+            update(title, detail)
             hud.react(.done);idle()
         case "model_used":
             replies.viewChanged(nil)

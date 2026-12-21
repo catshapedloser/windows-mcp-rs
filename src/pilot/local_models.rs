@@ -228,7 +228,10 @@ pub fn build_local_switcher_inventory(
     evaluated.sort_by(|(ma, ea), (mb, eb)| {
         let pa = matches!(ea, ModelEligibility::Promoted);
         let pb = matches!(eb, ModelEligibility::Promoted);
+        let va = ma.key.to_ascii_lowercase().contains("holo-pilot-") || ma.integrity_verified;
+        let vb = mb.key.to_ascii_lowercase().contains("holo-pilot-") || mb.integrity_verified;
         pb.cmp(&pa)
+            .then_with(|| vb.cmp(&va))
             .then_with(|| mb.composite_score().cmp(&ma.composite_score()))
             .then_with(|| ma.key.cmp(&mb.key))
     });
@@ -366,8 +369,7 @@ fn scan_models_dir(root: &Path, depth: u32, out: &mut Vec<InstalledLocalModel>) 
         let total_gb = file_gb(model) + file_gb(proj_path);
         let full_lower = model.to_string_lossy().to_lowercase();
 
-        if let Some(parent) = model.parent() {
-            let sc_path = parent.join("scorecard.json");
+        if let Some(sc_path) = find_scorecard_for_model(model) {
             if let Ok(raw) = std::fs::read_to_string(&sc_path) {
                 if let Ok(sc) = serde_json::from_str::<DiskScorecard>(&raw) {
                     let display = sc.display_name.unwrap_or_else(|| sc.key.clone());
@@ -610,6 +612,19 @@ pub async fn collect_live_local_inventory_nonblocking(
         .await
 }
 
+/// Resolves `scorecard.json` beside `gguf_path`, falling back to the canonicalized
+/// target directory when `gguf_path` is a symlink into a checkpoint folder.
+pub fn find_scorecard_for_model(gguf_path: &Path) -> Option<PathBuf> {
+    if let Some(sibling) = gguf_path.parent().map(|p| p.join("scorecard.json")) {
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    let canonical = gguf_path.canonicalize().ok()?;
+    let target_sibling = canonical.parent()?.join("scorecard.json");
+    target_sibling.is_file().then_some(target_sibling)
+}
+
 /// Verifies sibling `scorecard.json` provenance before scanning or launching
 /// a local GGUF checkpoint in `llama-server` (`AF-34`).
 /// When `strict == true` (enabled via `PILOT_STRICT_SCORECARD=1`), missing or
@@ -618,14 +633,13 @@ pub fn verify_model_file_before_boot_with_strict(
     gguf_path: &Path,
     strict: bool,
 ) -> Result<bool, String> {
-    let Some(parent) = gguf_path.parent() else {
+    let Some(sc_path) = find_scorecard_for_model(gguf_path) else {
         return if strict {
             Err("missing_scorecard_in_strict_mode".into())
         } else {
             Ok(false)
         };
     };
-    let sc_path = parent.join("scorecard.json");
     let Ok(raw) = std::fs::read_to_string(&sc_path) else {
         return if strict {
             Err("missing_scorecard_in_strict_mode".into())
@@ -672,9 +686,8 @@ pub fn verify_model_pair_before_boot_with_strict(
     strict: bool,
 ) -> Result<bool, String> {
     let gguf_verified = verify_model_file_before_boot_with_strict(gguf_path, strict)?;
-    let (exp_mm_bytes, exp_mm_sha, pair_id, mm_id) = gguf_path
-        .parent()
-        .and_then(|p| std::fs::read_to_string(p.join("scorecard.json")).ok())
+    let (exp_mm_bytes, exp_mm_sha, pair_id, mm_id) = find_scorecard_for_model(gguf_path)
+        .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|raw| serde_json::from_str::<DiskScorecard>(&raw).ok())
         .map(|sc| {
             (
@@ -1004,6 +1017,11 @@ mod tests {
         let nan_inv = build_local_switcher_inventory(&models, f64::NAN, None, 0, 0, 0);
         assert_eq!(nan_inv.active_key, None);
         assert!(nan_inv.cards.iter().all(|c| !c.selectable));
+
+        // On 48 GB Macs, verified Holo-Pilot-4B still outranks unpinned stock Holo4-35B.
+        let mac48 = build_local_switcher_inventory(&models, 48.0, None, 0, 0, 0);
+        assert_eq!(mac48.active_key.as_deref(), Some("holo-pilot-4b-v2.1"));
+        assert_eq!(mac48.cards[0].key, "holo-pilot-4b-v2.1");
     }
 
     #[test]

@@ -4068,11 +4068,94 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
         None
     };
     let steps = coalesced_steps.as_deref().unwrap_or(steps);
+    let pre_plan_rtc_epoch = crate::pilot::zero_gap::global_metrics()
+        .rtc_generation
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(cur_tid) = a
+        .get("task_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if let Ok(mut lw) = crate::pilot::lookahead_warmer::global_lookahead_warmer().lock() {
+            let _ = lw.consume_for_task(cur_tid, pre_plan_rtc_epoch, now_ms);
+        }
+    }
     let live_chunk_plan = if chunk_act_enabled {
         Some(crate::pilot::zero_gap::plan_live_batch_chunks(steps))
     } else {
         None
     };
+    // Bounded Stage 6 LookaheadWarmer (max_ahead = 1, ActionClass::Free only) paired with RTC.
+    if chunk_act_enabled {
+        if let Some(hint) = a.get("lookahead_next").and_then(|v| v.as_object()) {
+            let next_tid = hint.get("task_id").and_then(|v| v.as_str()).unwrap_or("");
+            let next_kind = hint
+                .get("kind")
+                .or_else(|| hint.get("tool"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let next_args = hint.get("args").cloned().unwrap_or_else(|| json!({}));
+            let mem_high = hint
+                .get("memory_pressure_high")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let post_plan_rtc_epoch = crate::pilot::zero_gap::global_metrics()
+                .rtc_generation
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let verdict = crate::pilot::lookahead_warmer::global_lookahead_warmer()
+                .lock()
+                .ok()
+                .map(|mut lw| {
+                    lw.schedule_checked_action(
+                        next_tid,
+                        next_kind,
+                        &next_args,
+                        post_plan_rtc_epoch,
+                        now_ms,
+                        mem_high,
+                    )
+                });
+            if let Some(crate::pilot::lookahead_warmer::LookaheadVerdict::Scheduled {
+                epoch,
+                task_id,
+                kind,
+            }) = verdict
+            {
+                if kind == "warm_local_model_async" {
+                    #[cfg(target_os = "macos")]
+                    tokio::spawn(async move {
+                        let t0 = std::time::Instant::now();
+                        if crate::pilot::local::start_warm_background(None).await.is_ok() {
+                            if let Ok(mut lw) =
+                                crate::pilot::lookahead_warmer::global_lookahead_warmer().lock()
+                            {
+                                let _ = lw.mark_ready(
+                                    &task_id,
+                                    epoch,
+                                    t0.elapsed().as_millis() as u64,
+                                );
+                            }
+                        }
+                    });
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = (epoch, task_id);
+                } else if let Ok(mut lw) =
+                    crate::pilot::lookahead_warmer::global_lookahead_warmer().lock()
+                {
+                    let _ = lw.mark_ready(&task_id, epoch, 0);
+                }
+            }
+        }
+    }
     let preflight = crate::pilot::batch_preflight::preflight_validate_json_batch(
         st,
         steps,

@@ -11,7 +11,7 @@ import AppKit
         startup.target=self;startup.action = #selector(mode)
         startup.setAccessibilityLabel("Agent at startup")
         addSubview(startup)
-        label("Automatic uses your Codex sign in when available. Familiar tasks run on this Mac first.",27,90,478,41)
+        label("Automatic connects to your ready cloud model (ChatGPT, Claude, or Gemini) with instant switching. Local only stays on this Mac.",27,90,478,41)
         rule(143)
         for (i,d) in [
             ("Show the floating controls","Drag the orb or the line to move them."),
@@ -42,7 +42,7 @@ import AppKit
         case .ask:startup.selectedSegment=1
         case .local:startup.selectedSegment=2
         }
-        startup.isEnabled = !app.agent.active && !app.presence.held
+        startup.isEnabled = !app.presence.held
         for (i,value) in [app.visible,app.workSession.hasLease,app.feed,app.showsOverlayInRecordings,app.handsFree].enumerated(){
             switches[i].state=value ? .on:.off
             switches[i].isEnabled=i==0 || app.workSession.phase.available
@@ -51,7 +51,7 @@ import AppKit
         folderText.stringValue=app.documentTask.folder?.lastPathComponent ?? "Drop a folder on Pip or choose one here."
     }
     @objc private func mode(){
-        guard let app=owner,!app.agent.active,!app.presence.held else{return}
+        guard let app=owner,!app.presence.held else{return}
         let mode:[Providers.Startup]=[.automatic,.ask,.local]
         guard mode.indices.contains(startup.selectedSegment) else{return}
         let choice=mode[startup.selectedSegment]

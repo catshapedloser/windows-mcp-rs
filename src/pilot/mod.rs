@@ -89,6 +89,7 @@ pub(crate) mod local_gbnf_ax_delta;
 #[path = "local/kv_compact.rs"]
 pub(crate) mod local_kv_compact;
 pub(crate) mod zero_gap;
+pub(crate) mod lookahead_warmer;
 pub(crate) mod partial_binder;
 pub(crate) mod prewarm_cache;
 pub(crate) mod speculative_probe;
@@ -928,7 +929,13 @@ impl Session {
     }
     #[cfg(target_os = "macos")]
     fn choose(&mut self, p: picker::Preference) -> Result<picker::Preference, &'static str> {
-        let selected = if self.catalog.is_empty() {
+        let target_brain = p.target_brain();
+        let catalog_has_target = target_brain.is_none_or(|b| {
+            self.catalog
+                .iter()
+                .any(|m| m["id"].as_str().and_then(brain::Brain::of) == Some(b))
+        });
+        let selected = if self.catalog.is_empty() || !catalog_has_target {
             p
         } else {
             picker::canonical(&self.catalog, &p)?
@@ -939,6 +946,7 @@ impl Session {
     #[cfg(target_os = "macos")]
     fn pick(&mut self, action: picker::Control) {
         use picker::Control::*;
+        let mut wake_cloud_pref: Option<picker::Preference> = None;
         let packet = match action {
             Show => json!({"phase":"show_models"}),
             Client(name) => json!({"phase":"show_models","client":name}),
@@ -955,8 +963,18 @@ impl Session {
             }
             Pick(p) => match self.choose(p) {
                 Ok(selected) => {
-                    if let (Some(brain), Some(link)) = (brain::Brain::of(&selected.model), self.codex.as_mut()) {
-                        link.use_brain(brain);
+                    let target = selected.target_brain();
+                    if let Some(link) = self.codex.as_mut() {
+                        let next_brain = target.unwrap_or_else(|| {
+                            if selected.wants_cloud() && link.brain() == brain::Brain::Local {
+                                brain::Brain::ChatGpt
+                            } else {
+                                link.brain()
+                            }
+                        });
+                        link.use_route(next_brain, selected.billing);
+                    } else if selected.wants_cloud() || selected.wants_local_model() {
+                        wake_cloud_pref = Some(selected.clone());
                     }
                     json!({"phase":"preference","preference":selected,"connected":self.active_provider(),"confirmed":!self.catalog.is_empty(),"routes":picker::route_snapshot(&self.catalog),"live_stream":live_stream::provider_blueprints(eagerness::Eagerness::Medium)})
                 }
@@ -964,6 +982,12 @@ impl Session {
             },
         };
         let _ = self.ui.try_send((codex::PRIVATE, packet));
+        if let Some(pref) = wake_cloud_pref {
+            let _ = self.ui.try_send((
+                codex::PRIVATE,
+                json!({"phase":"choose_agent","on":true,"preference":pref}),
+            ));
+        }
     }
     pub fn input(&mut self, st: &Arc<AppState>, mut v: Value, _companion:bool) {
         let start = Instant::now();
@@ -1039,18 +1063,37 @@ impl Session {
         #[cfg(target_os = "macos")]
         if v["kind"] == "codex" {
             if running && v["on"] == true {
+                if v["preference"].is_object() {
+                    if let Ok(p) = serde_json::from_value::<picker::Preference>(v["preference"].clone()) {
+                        let _ = self.choose(p);
+                    }
+                }
                 operator::keep_warm(st);
                 let standby = v["standby"] == true;
                 if !standby {
-                    if let Some(ready) = self.codex.as_mut().and_then(codex::Link::activate) {
-                        let _ = self.ui.try_send((codex::PRIVATE, ready));
-                        return;
+                    let target = self.preference.target_brain();
+                    let billing = self.preference.billing;
+                    if let Some(link) = self.codex.as_mut() {
+                        if let Some(ready) = link.activate() {
+                            let next_brain = target.unwrap_or_else(|| link.brain());
+                            link.use_route(next_brain, billing);
+                            let _ = self.ui.try_send((codex::PRIVATE, ready));
+                            return;
+                        }
                     }
                 } else if self.active_provider() {
                     return;
                 }
-                let brain = brain::Brain::of(&self.preference.model).unwrap_or_default();
-                self.codex = Some(codex::Link::connect(st.clone(), self.ui.clone(), standby,self.openings.clone(),brain));
+                let brain = self.preference.target_brain().unwrap_or_default();
+                let billing = self.preference.billing;
+                self.codex = Some(codex::Link::connect(
+                    st.clone(),
+                    self.ui.clone(),
+                    standby,
+                    self.openings.clone(),
+                    brain,
+                    billing,
+                ));
             } else {
                 self.codex = None;
                 let _ = self.ui.try_send((
@@ -1205,7 +1248,7 @@ impl Session {
                     let slot = if let Some(idx) = self.sides.iter().position(|l| l.busy_with().is_none()) {
                         idx
                     } else if self.sides.len() < max_side_lanes {
-                        self.sides.push(codex::Link::beside(st.clone(), output, openings, brain));
+                        self.sides.push(codex::Link::beside(st.clone(), output, openings, brain, self.preference.billing));
                         self.sides.len() - 1
                     } else {
                         (id as usize) % self.sides.len()
@@ -2317,6 +2360,16 @@ impl Session {
                 }
                 if matches!(
                     t.as_str(),
+                    "disconnect chatgpt"
+                        | "disconnect chat gpt"
+                        | "use local mode"
+                        | "switch to local mode"
+                ) {
+                    let _ = self.ui.try_send((codex::PRIVATE, json!({"phase":"choose_agent","on":false})));
+                    return;
+                }
+                if matches!(
+                    t.as_str(),
                     "connect chatgpt"
                         | "use chatgpt"
                         | "connect chat gpt"
@@ -2325,28 +2378,34 @@ impl Session {
                         | "use codex"
                         | "connect chat g p t"
                         | "use chat g p t"
-                        | "disconnect chatgpt"
-                        | "disconnect chat gpt"
-                        | "use local mode"
-                        | "switch to local mode"
+                        | "connect openai"
+                        | "use openai"
                 ) {
-                    let on=!t.starts_with("disconnect")&&!t.contains("local");
-                    // Asking for ChatGPT by name leaves a chosen Claude model.
-                    if on && brain::Brain::of(&self.preference.model)==Some(brain::Brain::Claude){
-                        self.preference.model.clear();
-                        self.preference.effort.clear();
-                        if let Some(link)=self.codex.as_mut(){link.use_brain(brain::Brain::ChatGpt)}
+                    self.preference.provider = "chatgpt".into();
+                    self.preference.model.clear();
+                    self.preference.effort.clear();
+                    let billing = self.preference.billing;
+                    if let Some(link) = self.codex.as_mut() {
+                        link.use_route(brain::Brain::ChatGpt, billing);
                     }
-                    let _=self.ui.try_send((codex::PRIVATE,json!({"phase":"choose_agent","on":on})));
+                    let _ = self.ui.try_send((
+                        codex::PRIVATE,
+                        json!({"phase":"choose_agent","on":true,"preference":self.preference}),
+                    ));
                     return;
                 }
                 if let Some((pin, question)) = picker::directed(raw, &self.preference) {
                     let event = match self.choose(pin) {
                         Err(msg) => json!({"phase":"selection_error","detail":msg}),
-                        Ok(_) if !self.active_provider() => {
-                            json!({"phase":"pending_instruction","instruction":question,"detail":"Choose an agent","preference":self.preference})
+                        Ok(choice) if !self.active_provider() => {
+                            // Wake directly onto the requested cloud provider/billing mode and run immediately.
+                            json!({"phase":"choose_agent","on":true,"preference":choice,"instruction":question})
                         }
                         Ok(choice) => {
+                            if let Some(link) = self.codex.as_mut() {
+                                let next_brain = choice.target_brain().unwrap_or_else(|| link.brain());
+                                link.use_route(next_brain, choice.billing);
+                            }
                             if self.codex.as_ref().is_some_and(|link| {
                                 link.submit(
                                     id,
@@ -2706,5 +2765,55 @@ mod tests {
             json!({"tool":"App","args":{"mode":"launch","background":true,"name":"Calculator"}})
         ])
         .is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_v096_wake_off_local_switches_provider_and_billing_without_getting_stuck() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut session = Session::new(tx);
+        // Simulate a stale ChatGPT-only catalog while disconnected (startup == local).
+        session.catalog = vec![json!({"id": "gpt-6.3-astra", "default": true, "efforts": ["low", "high"]})];
+        assert!(session.codex.is_none());
+
+        // Switching to Claude API while disconnected must NOT fail on the stale ChatGPT catalog
+        // AND must emit choose_agent(on=true) to wake off local immediately.
+        let Some(action) = picker::control_with_catalog("use claude api", &session.preference, &session.catalog) else {
+            panic!("expected picker control for 'use claude api'");
+        };
+        session.pick(action);
+        let mut events = Vec::new();
+        while let Ok((_, pkt)) = rx.try_recv() {
+            events.push(pkt);
+        }
+        assert!(
+            events.iter().any(|e| e["phase"] == "preference"
+                && e["preference"]["provider"] == "claude"
+                && e["preference"]["billing"] == "api"),
+            "expected preference packet, got: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| e["phase"] == "choose_agent"
+                && e["on"] == true
+                && e["preference"]["provider"] == "claude"
+                && e["preference"]["billing"] == "api"),
+            "expected choose_agent wake packet, got: {events:?}"
+        );
+
+        // Saying "get off local" while disconnected also wakes cloud automatically.
+        let Some(wake) = picker::control_with_catalog("get off local", &session.preference, &session.catalog) else {
+            panic!("expected picker control for 'get off local'");
+        };
+        session.pick(wake);
+        let mut wake_events = Vec::new();
+        while let Ok((_, pkt)) = rx.try_recv() {
+            wake_events.push(pkt);
+        }
+        assert!(
+            wake_events
+                .iter()
+                .any(|e| e["phase"] == "choose_agent" && e["on"] == true),
+            "expected wake packet for 'get off local', got: {wake_events:?}"
+        );
     }
 }

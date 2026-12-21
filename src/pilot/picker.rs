@@ -14,12 +14,77 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Default, Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BillingMode {
+    #[default]
+    Auto,
+    Plan,
+    Api,
+}
+
+impl BillingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Plan => "plan",
+            Self::Api => "api",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "automatic" => Some(Self::Auto),
+            "plan" | "subscription" | "sub" | "oauth" => Some(Self::Plan),
+            "api" | "api_key" | "apikey" | "key" | "credit" | "credits" => Some(Self::Api),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preference {
     pub model: String,
     pub effort: String,
     pub priority: Priority,
+    pub billing: BillingMode,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub provider: String,
+}
+
+impl Preference {
+    /// Target provider implied by `model` first, then explicit `provider`.
+    pub fn target_brain(&self) -> Option<super::brain::Brain> {
+        if let Some(from_model) = super::brain::Brain::of(&self.model) {
+            return Some(from_model);
+        }
+        match self.provider.trim().to_ascii_lowercase().as_str() {
+            "chatgpt" | "openai" | "codex" => Some(super::brain::Brain::ChatGpt),
+            "claude" | "anthropic" => Some(super::brain::Brain::Claude),
+            "gemini" | "google" => Some(super::brain::Brain::Gemini),
+            "local" | "holo" | "holo4" | "offline" => Some(super::brain::Brain::Local),
+            _ => None,
+        }
+    }
+
+    /// True when this preference requests cloud routing (including waking off local).
+    pub fn wants_cloud(&self) -> bool {
+        if self.wants_local_model() {
+            return false;
+        }
+        self.provider.eq_ignore_ascii_case("auto")
+            || self
+                .target_brain()
+                .is_some_and(|b| b != super::brain::Brain::Local)
+            || self.billing != BillingMode::Auto
+    }
+
+    /// True when this preference explicitly selects the local on-device model.
+    pub fn wants_local_model(&self) -> bool {
+        self.provider.eq_ignore_ascii_case("local")
+            || super::brain::Brain::of(&self.model) == Some(super::brain::Brain::Local)
+    }
 }
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -225,8 +290,14 @@ pub fn control_with_catalog(text: &str, previous: &Preference, models: &[Value])
         "set model to ",
         "set the model to ",
         "switch models to ",
+        "switch model to ",
+        "switch the model to ",
+        "change models to ",
+        "change model to ",
+        "change the model to ",
         "switch to model ",
         "switch to ",
+        "change to ",
         "use ",
     ]
     .iter()
@@ -240,6 +311,35 @@ pub fn control_with_catalog(text: &str, previous: &Preference, models: &[Value])
     }
     control(text, previous)
 }
+/// Strips a trailing or standalone billing qualifier (`api`, `api key`, `plan`, `subscription`)
+/// from a model/provider phrase, returning `(remaining_phrase, explicit_billing)`.
+fn extract_billing(phrase: &str) -> (&str, Option<BillingMode>) {
+    let trimmed = phrase.trim();
+    for (suffix, mode) in [
+        (" on api key", BillingMode::Api),
+        (" with api key", BillingMode::Api),
+        (" via api key", BillingMode::Api),
+        (" api key", BillingMode::Api),
+        (" on api", BillingMode::Api),
+        (" with api", BillingMode::Api),
+        (" via api", BillingMode::Api),
+        (" api credit", BillingMode::Api),
+        (" api credits", BillingMode::Api),
+        (" api", BillingMode::Api),
+        (" on plan", BillingMode::Plan),
+        (" with plan", BillingMode::Plan),
+        (" via plan", BillingMode::Plan),
+        (" on my plan", BillingMode::Plan),
+        (" subscription", BillingMode::Plan),
+        (" plan", BillingMode::Plan),
+    ] {
+        if let Some(rest) = trimmed.strip_suffix(suffix) {
+            return (rest.trim(), Some(mode));
+        }
+    }
+    (trimmed, None)
+}
+
 pub fn control(text: &str, previous: &Preference) -> Option<Control> {
     let norm = super::normalized(text);
     let s = super::language::request(&norm).trim_end_matches(" please");
@@ -247,12 +347,32 @@ pub fn control(text: &str, previous: &Preference) -> Option<Control> {
         "models" | "model picker" | "show models" | "open model picker" | "show model stats"
         | "choose a model" | "show my models" => return Some(Control::Show),
         "use auto"
+        | "switch to auto"
+        | "switch model to auto"
+        | "switch models to auto"
+        | "change model to auto"
+        | "change models to auto"
         | "automatic model"
         | "pick automatically"
         | "choose automatically"
         | "use automatic selection"
         | "auto select"
-        | "pick the best model" => return Some(Control::Pick(Preference::default())),
+        | "pick the best model"
+        | "get off local"
+        | "stop using local"
+        | "leave local"
+        | "leave local mode"
+        | "exit local"
+        | "exit local mode"
+        | "use cloud"
+        | "switch to cloud"
+        | "use cloud model"
+        | "use cloud models" => {
+            return Some(Control::Pick(Preference {
+                provider: "auto".into(),
+                ..Default::default()
+            }))
+        }
         "prioritize speed" | "prefer speed" | "use the fastest model" => {
             return Some(Control::Pick(Preference {
                 priority: Priority::Speed,
@@ -294,17 +414,67 @@ pub fn control(text: &str, previous: &Preference) -> Option<Control> {
         "use model ",
         "set model to ",
         "set the model to ",
+        "set provider to ",
         "switch models to ",
-        "switch to ",
+        "switch model to ",
+        "switch the model to ",
+        "switch provider to ",
+        "change models to ",
+        "change model to ",
+        "change the model to ",
+        "change provider to ",
         "switch to model ",
+        "switch to ",
+        "change to ",
+        "use provider ",
         "use ",
     ]
     .iter()
     .find_map(|v| s.strip_prefix(v))?;
-    let phrase = candidate
+    let raw_phrase = candidate
+        .trim_start_matches("my ")
         .trim_start_matches("model ")
+        .trim_start_matches("models ")
         .trim_end_matches(" reasoning")
-        .trim_end_matches(" effort");
+        .trim_end_matches(" effort")
+        .trim();
+    // Standalone billing switches ("use api", "use api key", "use plan", "use subscription").
+    if matches!(
+        raw_phrase,
+        "api" | "api key" | "api credit" | "api credits" | "my api" | "my api key"
+    ) {
+        if p.wants_local_model() {
+            p.model.clear();
+            p.effort.clear();
+            p.provider = "auto".into();
+        }
+        p.billing = BillingMode::Api;
+        return Some(Control::Pick(p));
+    }
+    if matches!(raw_phrase, "plan" | "my plan" | "subscription" | "my subscription") {
+        if p.wants_local_model() {
+            p.model.clear();
+            p.effort.clear();
+            p.provider = "auto".into();
+        }
+        p.billing = BillingMode::Plan;
+        return Some(Control::Pick(p));
+    }
+    let (phrase, billing_override) = extract_billing(raw_phrase);
+    if let Some(mode) = billing_override {
+        p.billing = mode;
+    }
+    // Normalize common spoken variants of ChatGPT / OpenAI.
+    let norm_provider = match phrase {
+        "chat gpt" | "chat g p t" | "openai" | "open ai" | "codex" | "chatgpt" => Some("chatgpt"),
+        _ => None,
+    };
+    if norm_provider == Some("chatgpt") {
+        p.provider = "chatgpt".into();
+        p.model.clear();
+        p.effort.clear();
+        return Some(Control::Pick(p));
+    }
     // Gemini CLI names the separate app. Plain Gemini is Pilot's own model.
     if matches!(phrase, "gemini cli" | "gemini code") {
         return Some(Control::Client("Gemini"));
@@ -312,6 +482,7 @@ pub fn control(text: &str, previous: &Preference) -> Option<Control> {
     // Speech often hears "Holo" as a word it knows.
     let local = phrase.trim_start_matches("the ").trim_end_matches(" model");
     if matches!(local, "holo" | "holo4" | "holo 4" | "hollow" | "local" | "offline" | "on this mac") {
+        p.provider = "local".into();
         p.model = "holo4".into();
         p.effort = String::new();
         return Some(Control::Pick(p));
@@ -324,24 +495,33 @@ pub fn control(text: &str, previous: &Preference) -> Option<Control> {
         let Some(effort) = effort.filter(|e| *e != "xhigh" || name != "carbon") else {
             return Some(Control::Show);
         };
+        p.provider = "gemini".into();
         p.model = format!("gemini-4-{name}");
         p.effort = if effort == "auto" { "".into() } else { effort.into() };
         return Some(Control::Pick(p));
     }
-    let recognized = ["gpt", "g p t", "astra", "sol", "luna", "terra", "chatgpt"]
+    let recognized = ["gpt", "g p t", "astra", "sol", "luna", "terra", "chatgpt", "openai", "open ai"]
         .iter()
         .any(|prefix| phrase.starts_with(prefix));
     let claude = phrase
         .strip_prefix("claude code ")
+        .or_else(|| phrase.strip_prefix("claude api "))
+        .or_else(|| phrase.strip_prefix("claude plan "))
         .or_else(|| phrase.strip_prefix("claude "))
         .unwrap_or(phrase);
+    if phrase.starts_with("claude api ") {
+        p.billing = BillingMode::Api;
+    } else if phrase.starts_with("claude plan ") {
+        p.billing = BillingMode::Plan;
+    }
     let alias = claude.split_whitespace().next().unwrap_or("");
     // "Claude Code" names the separate app. Plain Claude is Pilot's own model.
     let external = phrase.starts_with("claude code");
     if phrase == "claude code" {
         return Some(Control::Client("Claude Code"));
     }
-    if phrase == "claude" {
+    if phrase == "claude" || phrase == "anthropic" {
+        p.provider = "claude".into();
         p.model = "claude-sonnet".into();
         p.effort = String::new();
         return Some(Control::Pick(p));
@@ -371,6 +551,7 @@ pub fn control(text: &str, previous: &Preference) -> Option<Control> {
         } else if external {
             Control::Claude(model, effort)
         } else {
+            p.provider = "claude".into();
             p.model = format!("claude-{model}");
             p.effort = effort.into();
             Control::Pick(p)
@@ -380,7 +561,17 @@ pub fn control(text: &str, previous: &Preference) -> Option<Control> {
         return (s.starts_with("use model ") || s.starts_with("set model "))
             .then_some(Control::Show);
     }
-    let mut stem = phrase.trim_start_matches("chatgpt ");
+    let mut stem = phrase
+        .trim_start_matches("chatgpt ")
+        .trim_start_matches("openai ")
+        .trim_start_matches("open ai ");
+    if let Some(rest) = stem.strip_prefix("api ") {
+        p.billing = BillingMode::Api;
+        stem = rest;
+    } else if let Some(rest) = stem.strip_prefix("plan ") {
+        p.billing = BillingMode::Plan;
+        stem = rest;
+    }
     let mut chosen = "";
     for suffix in [
         "extra high",
@@ -405,11 +596,19 @@ pub fn control(text: &str, previous: &Preference) -> Option<Control> {
             break;
         }
     }
-    if stem == "chatgpt" {
-        return Some(Control::Show);
+    if matches!(stem, "chatgpt" | "openai" | "open ai") {
+        p.provider = "chatgpt".into();
+        p.model.clear();
+        p.effort = if chosen == "auto" {
+            "".into()
+        } else {
+            chosen.into()
+        };
+        return Some(Control::Pick(p));
     }
     // Speech can fuse "Astra on" into the last syllable. Limit this
     // correction to a model phrase immediately followed by a known effort.
+    p.provider = "chatgpt".into();
     p.model = if !chosen.is_empty() && stem.ends_with("astron") {
         format!("{}astra", stem.trim_end_matches("astron"))
     } else {
@@ -432,8 +631,9 @@ pub fn directed<'a>(text: &'a str, previous: &Preference) -> Option<(Preference,
             continue;
         };
         let tail = raw[i + 4..].trim();
-        if !tail.is_empty() && !pin.model.is_empty() && !super::dangerous(&super::normalized(tail))
-        {
+        let names_target =
+            !pin.model.is_empty() || !pin.provider.is_empty() || pin.billing != previous.billing;
+        if !tail.is_empty() && names_target && !super::dangerous(&super::normalized(tail)) {
             return Some((pin, tail));
         }
     }
@@ -476,6 +676,8 @@ fn asked(models: &[Value], pref: &Preference, text: &str, pick: Pick) -> Pick {
     } else {
         return pick;
     };
+    // Prefer any model marked highest tier/rank in the live catalog, then fall
+    // back across major providers evenly so no single vendor is favored.
     fn strongest_model(models: &[Value]) -> Option<&Value> {
         if let Some(ranked) = models
             .iter()
@@ -1371,6 +1573,63 @@ mod tests {
         let safe = ep.sanitized_for_agent();
         assert_eq!(safe["has_credential_env"], true);
         assert!(!safe.to_string().contains("ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn test_v096_natural_language_provider_and_billing_switching() {
+        let base = Preference::default();
+        for (phrase, exp_brain, exp_billing, exp_cloud) in [
+            ("switch models to claude", Some(super::super::brain::Brain::Claude), BillingMode::Auto, true),
+            ("change model to claude", Some(super::super::brain::Brain::Claude), BillingMode::Auto, true),
+            ("use claude api", Some(super::super::brain::Brain::Claude), BillingMode::Api, true),
+            ("use claude api key", Some(super::super::brain::Brain::Claude), BillingMode::Api, true),
+            ("use claude plan", Some(super::super::brain::Brain::Claude), BillingMode::Plan, true),
+            ("use claude opus api", Some(super::super::brain::Brain::Claude), BillingMode::Api, true),
+            ("use chatgpt", Some(super::super::brain::Brain::ChatGpt), BillingMode::Auto, true),
+            ("use openai", Some(super::super::brain::Brain::ChatGpt), BillingMode::Auto, true),
+            ("use chatgpt api", Some(super::super::brain::Brain::ChatGpt), BillingMode::Api, true),
+            ("use chatgpt plan", Some(super::super::brain::Brain::ChatGpt), BillingMode::Plan, true),
+            ("use openai api", Some(super::super::brain::Brain::ChatGpt), BillingMode::Api, true),
+            ("use gemini", Some(super::super::brain::Brain::Gemini), BillingMode::Auto, true),
+            ("use auto", None, BillingMode::Auto, true),
+            ("get off local", None, BillingMode::Auto, true),
+            ("stop using local", None, BillingMode::Auto, true),
+            ("use cloud", None, BillingMode::Auto, true),
+            ("use api", None, BillingMode::Api, true),
+            ("use plan", None, BillingMode::Plan, true),
+            ("use holo4", Some(super::super::brain::Brain::Local), BillingMode::Auto, false),
+        ] {
+            let Some(Control::Pick(pick)) = control(phrase, &base) else {
+                panic!("expected Control::Pick for '{phrase}', got {:?}", control(phrase, &base));
+            };
+            assert_eq!(pick.target_brain(), exp_brain, "brain mismatch for '{phrase}'");
+            assert_eq!(pick.billing, exp_billing, "billing mismatch for '{phrase}'");
+            assert_eq!(pick.wants_cloud(), exp_cloud, "wants_cloud mismatch for '{phrase}'");
+        }
+
+        // Switching to API or Plan while previously pinned to local clears local and wakes cloud.
+        let on_local = Preference {
+            provider: "local".into(),
+            model: "holo4".into(),
+            ..Default::default()
+        };
+        let Some(Control::Pick(wake_api)) = control("use api", &on_local) else {
+            panic!("use api from local must wake cloud");
+        };
+        assert!(wake_api.wants_cloud());
+        assert_eq!(wake_api.billing, BillingMode::Api);
+        assert!(wake_api.model.is_empty());
+
+        // Directed instructions work with provider + billing mode.
+        let (pin, body) = directed("use claude api to summarize the open window", &base).unwrap();
+        assert_eq!(pin.target_brain(), Some(super::super::brain::Brain::Claude));
+        assert_eq!(pin.billing, BillingMode::Api);
+        assert_eq!(body, "summarize the open window");
+
+        let (pin2, body2) = directed("use chatgpt plan to check the budget", &base).unwrap();
+        assert_eq!(pin2.target_brain(), Some(super::super::brain::Brain::ChatGpt));
+        assert_eq!(pin2.billing, BillingMode::Plan);
+        assert_eq!(body2, "check the budget");
     }
 }
 

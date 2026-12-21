@@ -37,6 +37,8 @@ pub struct WipeCounters {
     pub speculative_probes_wiped: usize,
     #[serde(default)]
     pub ground_cache_wiped: usize,
+    #[serde(default)]
+    pub lookahead_entries_wiped: usize,
     pub checkpoints_wiped: usize,
 }
 
@@ -53,6 +55,7 @@ impl WipeCounters {
             .saturating_add(self.ax_delta_frames_wiped)
             .saturating_add(self.speculative_probes_wiped)
             .saturating_add(self.ground_cache_wiped)
+            .saturating_add(self.lookahead_entries_wiped)
     }
 }
 
@@ -282,6 +285,7 @@ pub fn execute_panic_scrub(
     let ax_delta_frames_wiped = super::local_gbnf_ax_delta::privacy_wipe_global_ax_delta_codec();
     let speculative_probes_wiped = super::speculative_probe::privacy_wipe_global_speculative_probes();
     let ground_cache_wiped = super::ground_cache::privacy_wipe_global_ground_cache();
+    let lookahead_entries_wiped = super::lookahead_warmer::privacy_wipe_global_lookahead();
     let _ = super::zero_gap::bump_ground_fence_epoch();
     let rep = crate::privacy::global().wipe_ephemeral_memory_in(
         control,
@@ -300,6 +304,7 @@ pub fn execute_panic_scrub(
         ax_delta_frames_wiped,
         speculative_probes_wiped,
         ground_cache_wiped,
+        lookahead_entries_wiped,
         checkpoints_wiped: rep.checkpoints_wiped,
     };
     let ts = now_ms();
@@ -351,6 +356,7 @@ mod tests {
                 ax_delta_frames_wiped: 0,
                 speculative_probes_wiped: 0,
                 ground_cache_wiped: 0,
+                lookahead_entries_wiped: 0,
                 checkpoints_wiped: 5,
             },
             false,
@@ -375,6 +381,7 @@ mod tests {
                 ax_delta_frames_wiped: 0,
                 speculative_probes_wiped: 0,
                 ground_cache_wiped: 0,
+                lookahead_entries_wiped: 0,
                 checkpoints_wiped: 3,
             },
             true,

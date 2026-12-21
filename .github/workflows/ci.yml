@@ -24,6 +24,19 @@ jobs:
         env:
           RUST_TEST_THREADS: "1"
         run: cargo test --lib || cargo test --bins
+      - name: Cross-platform client-parity conformance gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=$(command -v python3 || command -v python)
+          "$PY" scripts/verify_client_parity.py --self-test
+          case "${{ matrix.os }}" in
+            macos-*) PLAT="macos" ;;
+            windows-*) PLAT="windows" ;;
+            *) PLAT="linux" ;;
+          esac
+          cargo run --quiet -- --emit-conformance-report > conformance_report.json
+          "$PY" scripts/verify_client_parity.py --platform "$PLAT" --check-report conformance_report.json
 
   windows-desktop:
     # A real Windows desktop, driven through the built server.

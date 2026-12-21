@@ -86,11 +86,16 @@ pub struct Found {
     pub projector: PathBuf,
     /// Position in `SCORED` (`0` = top stock, `usize::MAX` for custom promoted models).
     rank: usize,
+    /// True for scorecard-verified Pilot-tuned `holo-pilot-4b` checkpoints, which
+    /// outrank unverified stock downloads (such as LM Studio `Holo4-35B-A3B`) unless
+    /// explicitly overridden via `PILOT_LOCAL_MODEL`.
+    verified_pilot: bool,
     composite: i64,
     gigabytes: f64,
 }
 
-/// The best found model that fits `ram_gb` (highest composite score, tie-broken by rank).
+/// The best found model that fits `ram_gb` (verified Pilot-tuned checkpoints first,
+/// then highest composite score, tie-broken by rank).
 fn choose(found: &[Found], ram_gb: f64) -> Option<&Found> {
     if !ram_gb.is_finite() || ram_gb <= 0.0 {
         return None;
@@ -98,7 +103,12 @@ fn choose(found: &[Found], ram_gb: f64) -> Option<&Found> {
     found
         .iter()
         .filter(|f| f.gigabytes + OVERHEAD_GB <= ram_gb * USABLE)
-        .max_by(|a, b| a.composite.cmp(&b.composite).then_with(|| b.rank.cmp(&a.rank)))
+        .max_by(|a, b| {
+            a.verified_pilot
+                .cmp(&b.verified_pilot)
+                .then_with(|| a.composite.cmp(&b.composite))
+                .then_with(|| b.rank.cmp(&a.rank))
+        })
 }
 
 fn gigabytes(path: &Path) -> f64 {
@@ -121,13 +131,24 @@ fn rank(path: &Path) -> Option<usize> {
     SCORED.iter().position(|s| name.contains(s.key))
 }
 
+fn resolve_scorecard_path(model: &Path) -> Option<PathBuf> {
+    if let Some(sibling) = model.parent().map(|p| p.join("scorecard.json")) {
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    let canonical = model.canonicalize().ok()?;
+    let target_sibling = canonical.parent()?.join("scorecard.json");
+    target_sibling.is_file().then_some(target_sibling)
+}
+
 fn custom_holo_pilot_score(model: &Path) -> Option<i64> {
     let name = model.to_string_lossy().to_lowercase();
     let file = model.file_name()?.to_string_lossy().to_lowercase();
-    if !is_supported_quant(&file) || !name.contains("holo-pilot-4b") {
+    if !is_supported_quant(&file) || !name.contains("holo-pilot-") {
         return None;
     }
-    let scorecard_path = model.parent()?.join("scorecard.json");
+    let scorecard_path = resolve_scorecard_path(model)?;
     let raw = std::fs::read_to_string(scorecard_path).ok()?;
     let card: ModelScorecard = serde_json::from_str(&raw).ok()?;
     card.passes_promotion_gate().then(|| card.composite_score())
@@ -146,10 +167,10 @@ fn scan(root: &Path, depth: u32, out: &mut Vec<Found>) {
         }
     }
     for model in &files {
-        let (r, composite) = if let Some(custom_score) = custom_holo_pilot_score(model) {
-            (0usize, custom_score)
+        let (r, verified_pilot, composite) = if let Some(custom_score) = custom_holo_pilot_score(model) {
+            (0usize, true, custom_score)
         } else if let Some(idx) = rank(model) {
-            (idx, SCORED[idx].composite_score())
+            (idx, false, SCORED[idx].composite_score())
         } else {
             continue;
         };
@@ -165,6 +186,7 @@ fn scan(root: &Path, depth: u32, out: &mut Vec<Found>) {
                 model: model.clone(),
                 projector: projector.clone(),
                 rank: r,
+                verified_pilot,
                 composite,
                 gigabytes: gigabytes(model) + gigabytes(projector),
             });
@@ -222,6 +244,7 @@ mod tests {
             model: format!("m{rank}").into(),
             projector: "p".into(),
             rank,
+            verified_pilot: false,
             composite: SCORED[rank].composite_score(),
             gigabytes,
         }
@@ -362,5 +385,61 @@ mod tests {
             .model
             .to_string_lossy()
             .contains("holo-pilot-4b-v2"));
+        assert!(found[0].verified_pilot);
+    }
+
+    #[test]
+    fn test_v096_verified_holo_pilot_4b_beats_stock_35b_on_48gb_mac() {
+        let stock_35b = Found {
+            model: "/lmstudio/Hcompany/Holo4-35B-A3B-GGUF/q4_k_m.gguf".into(),
+            projector: "/lmstudio/Hcompany/Holo4-35B-A3B-GGUF/mmproj.gguf".into(),
+            rank: 0,
+            verified_pilot: false,
+            composite: 422,
+            gigabytes: 22.2,
+        };
+        let pilot_4b_v4 = Found {
+            model: "/pilot/models/holo-pilot-4b-v4/holo-pilot-4b-v4.q5_k_m.gguf".into(),
+            projector: "/pilot/models/holo-pilot-4b-v4/mmproj-f16.gguf".into(),
+            rank: 0,
+            verified_pilot: true,
+            composite: 410,
+            gigabytes: 3.7,
+        };
+        let candidates = [stock_35b, pilot_4b_v4];
+        let picked = choose(&candidates, 48.0).expect("must choose a model");
+        assert!(picked.verified_pilot);
+        assert!(picked.model.to_string_lossy().contains("holo-pilot-4b-v4"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v096_symlinked_gguf_resolves_canonical_scorecard_json() {
+        let root = std::env::temp_dir().join(format!("pilot_pick_symlink_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let target_dir = root.join("real_checkpoint");
+        let link_dir = root.join("symlink_view");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&link_dir).unwrap();
+
+        let real_gguf = target_dir.join("holo-pilot-4b-v4.q5_k_m.gguf");
+        let real_mmproj = target_dir.join("mmproj-f16.gguf");
+        std::fs::write(&real_gguf, b"weights").unwrap();
+        std::fs::write(&real_mmproj, b"proj").unwrap();
+        std::fs::write(
+            target_dir.join("scorecard.json"),
+            r#"{"key":"holo-pilot-4b-v4","frozen_37_pass":33,"frozen_37_harm":0,"screenspot_2look_pct":75.0,"total_gb":3.7}"#,
+        )
+        .unwrap();
+
+        std::os::unix::fs::symlink(&real_gguf, link_dir.join("holo-pilot-4b-v4.q5_k_m.gguf")).unwrap();
+        std::os::unix::fs::symlink(&real_mmproj, link_dir.join("mmproj-f16.gguf")).unwrap();
+
+        let mut found = Vec::new();
+        scan(&link_dir, 3, &mut found);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].verified_pilot);
+        assert_eq!(found[0].composite, 405);
     }
 }

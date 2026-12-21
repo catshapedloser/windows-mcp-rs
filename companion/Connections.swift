@@ -17,9 +17,18 @@ import AppKit
         }
         models.onFeedback={ [weak self] helpful in self?.wire.send(["kind":"feedback","helpful":helpful]) }
         models.onSelection={ [weak self] choice in
-            guard let self,self.connected,self.agent.connected,!self.presence.held else{return false}
-            self.wire.send(["kind":"preference","preference":choice])
+            guard let self,self.connected,!self.presence.held else{return false}
+            _=self.providers.save(model:choice)
+            if self.agent.connected {
+                self.wire.send(["kind":"preference","preference":choice])
+            }
             return true
+        }
+        models.onSaveAPIKey={ [weak self] provider,key in
+            self?.saveAPIKey(provider:provider,rawKey:key) ?? (false,"Pilot not ready")
+        }
+        models.onRemoveAPIKey={ [weak self] provider in
+            self?.removeAPIKey(provider:provider) ?? (false,"Pilot not ready")
         }
         models.onUse={ [weak self] service,choice in
             guard let self else{return}
@@ -28,13 +37,11 @@ import AppKit
                 localOnly()
                 if !visible{toggle()}
                 models.orderOut(nil)
-            case .codex:
+            case .codex,.claude,.gemini:
                 guard connected,!presence.held else{update("Pilot paused","Resume first");return}
-                wire.send(["kind":"preference","preference":choice])
-                if !agent.connected{enableChat()}
+                enableChat(preference:choice)
                 if agent.connected{models.orderOut(nil)}
-            case .gemini,.other:exportSettings()
-            case .claude:break
+            case .other:exportSettings()
             }
         }
         models.onSetup={ [weak self] service in
@@ -43,10 +50,7 @@ import AppKit
             case .local:pickFolder()
             case .codex:addCodex()
             case .claude:addClaude()
-            case .gemini:
-                if let app=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.google.GeminiMacOS"){
-                    NSWorkspace.shared.open(app)
-                }else{update("Gemini unavailable","Check Applications")}
+            case .gemini:exportSettings()
             case .other:exportFleet()
             }
         }

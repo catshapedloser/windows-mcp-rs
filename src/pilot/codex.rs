@@ -161,10 +161,10 @@ impl Server {
             .await?;
         Ok(server)
     }
-    async fn open(base: &Path, brain: Brain) -> Result<Self> {
+    async fn open(base: &Path, brain: Brain, billing: BillingMode) -> Result<Self> {
         match brain {
             Brain::ChatGpt => Self::open_codex(base).await,
-            Brain::Claude => Self::open_claude(base).await,
+            Brain::Claude => Self::open_claude(base, billing).await,
             Brain::Gemini => Self::open_gemini(base).await,
             Brain::Local => Self::open_local(base).await,
         }
@@ -193,14 +193,14 @@ impl Server {
             (true, _) => "ChatGPT connected on your API credit",
         }
     }
-    /// Pilot's own translator, running the owner's Claude Code sign in.
-    async fn open_claude(base: &Path) -> Result<Self> {
-        let binary = tokio::task::spawn_blocking(super::client_setup::claude_cli)
+    /// Pilot's own translator, running the owner's Claude Code sign in or saved API key.
+    async fn open_claude(base: &Path, billing: BillingMode) -> Result<Self> {
+        let binary = tokio::task::spawn_blocking(move || super::client_setup::claude_cli_for_billing(billing))
             .await
             .map_err(|_| OFFLINE)??;
         let directory = private_dir(base.join("claude"))?;
         let mut command = Command::new(std::env::current_exe().map_err(|_| OFFLINE)?);
-        command.arg("--claude-engine").arg(binary);
+        command.arg("--claude-engine").arg(binary).arg(billing.as_str());
         Self::start(command, directory, OFFLINE).await
     }
     /// Pilot's own translator, running the owner's Antigravity sign in.
@@ -328,7 +328,7 @@ async fn read_message(out: &mut BufReader<ChildStdout>, buf: &mut Vec<u8>) -> Re
 pub async fn check_connection(base: &Path) -> Result<Value> {
     let started = Instant::now();
     tokio::time::timeout(Duration::from_secs(45), async {
-        let (host, _, models) = prepare(base, Brain::ChatGpt).await?;
+        let (host, _, models) = prepare(base, Brain::ChatGpt, BillingMode::Auto).await?;
         let row = json!({"provider":"ChatGPT","catalog":models.len(),
             "default":models.iter().find(|m|m["default"]==true).map(|m|m["id"].clone()),
             "ready_ms":started.elapsed().as_millis(),"ephemeral":true,"turns":0});
@@ -342,7 +342,7 @@ pub async fn check_connection(base: &Path) -> Result<Value> {
 /// ID, balance, message content or credential. No login or billing action.
 pub async fn plan_check(base: &Path) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(12),async {
-        let mut host=Server::open(base, Brain::ChatGpt).await?;
+        let mut host=Server::open(base, Brain::ChatGpt, BillingMode::Plan).await?;
         let data=host.call(4,"account/rateLimits/read",json!({})).await?;
         let limits=&data["rateLimits"];
         let usage=|name:&str|limits[name]["usedPercent"].as_f64();
@@ -360,7 +360,7 @@ pub async fn plan_check(base: &Path) -> Result<Value> {
     }).await.map_err(|_|TIMEOUT)?
 }
 pub async fn probe(base: &Path) -> Result<()> {
-    let server = tokio::time::timeout(Duration::from_secs(15), Server::open(base, Brain::ChatGpt))
+    let server = tokio::time::timeout(Duration::from_secs(15), Server::open(base, Brain::ChatGpt, BillingMode::Plan))
         .await
         .map_err(|_| TIMEOUT)??;
     server.shutdown().await;
@@ -424,7 +424,7 @@ async fn list_models(host: &mut Server) -> Result<Vec<Value>> {
 }
 pub async fn catalog(base: &Path) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(18), async {
-        let mut server = Server::open(base, Brain::ChatGpt).await?;
+        let mut server = Server::open(base, Brain::ChatGpt, BillingMode::Auto).await?;
         let models = list_models(&mut server).await?;
         server.shutdown().await;
         let stats = HistoryStore::open(base)
@@ -438,7 +438,7 @@ pub async fn catalog(base: &Path) -> Result<Value> {
 
 use super::brain::Brain;
 use super::chat_turn::{Conversation, State};
-use super::picker::{HistoryStore, Preference, Trial};
+use super::picker::{BillingMode, HistoryStore, Preference, Trial};
 use tokio::time::Instant;
 
 #[path="live_catalog.rs"]
@@ -446,8 +446,8 @@ mod live_catalog;
 use live_catalog::{LiveCatalog,Update as CatalogUpdate};
 
 enum CommandIn {
-    /// Connect to this provider before it is asked anything.
-    Use(Brain),
+    /// Connect to this provider and billing lane before it is asked anything.
+    Use(Brain, BillingMode),
     Refresh,
     Direction(String, Option<PathBuf>, Preference, u64, Option<super::studio::Request>,u64,Option<Anchor>),
     Rate(bool),
@@ -479,6 +479,7 @@ pub struct Link {
     direction:tokio::sync::watch::Sender<u64>,
     task: tokio::task::JoinHandle<()>,
     brain: Brain,
+    billing: BillingMode,
     lane: Lane,
 }
 /// What a running lane shares with the app.
@@ -505,19 +506,20 @@ impl Drop for Link {
     }
 }
 impl Link {
-    pub(super) fn connect(st: Arc<AppState>, output: Sink, standby: bool,openings:super::launch::Openings,brain:Brain) -> Self {
-        Self::open(st,output,standby,openings,brain,Lane::default())
+    pub(super) fn connect(st: Arc<AppState>, output: Sink, standby: bool,openings:super::launch::Openings,brain:Brain,billing:BillingMode) -> Self {
+        Self::open(st,output,standby,openings,brain,billing,Lane::default())
     }
     /// A second lane for a job that runs beside the one on screen.
-    pub(super) fn beside(st: Arc<AppState>, output: Sink, openings:super::launch::Openings, brain:Brain) -> Self {
-        Self::open(st,super::aside::tagged(output),false,openings,brain,Lane{aside:true,..Lane::default()})
+    pub(super) fn beside(st: Arc<AppState>, output: Sink, openings:super::launch::Openings, brain:Brain, billing:BillingMode) -> Self {
+        Self::open(st,super::aside::tagged(output),false,openings,brain,billing,Lane{aside:true,..Lane::default()})
     }
     /// The request this lane is working on.
     pub(super) fn busy_with(&self) -> Option<u64> {
         match self.lane.job.load(std::sync::atomic::Ordering::Relaxed) { 0 => None, id => Some(id) }
     }
     pub(super) fn brain(&self) -> Brain { self.brain }
-    fn open(st: Arc<AppState>, output: Sink, standby: bool,openings:super::launch::Openings,brain:Brain,lane:Lane) -> Self {
+    pub(super) fn billing(&self) -> BillingMode { self.billing }
+    fn open(st: Arc<AppState>, output: Sink, standby: bool,openings:super::launch::Openings,brain:Brain,billing:BillingMode,lane:Lane) -> Self {
         let (tx, rx) = mpsc::channel(12);
         let (close,mut closed)=tokio::sync::watch::channel(false);
         let (direction,mut revisions)=tokio::sync::watch::channel(0u64);
@@ -525,7 +527,7 @@ impl Link {
         let track=recent.clone();
         let shared=lane.clone();
         let task = tokio::spawn(async move {
-            let result = run(st, &output, rx,&mut closed,&mut revisions,track,openings,brain,shared).await;
+            let result = run(st, &output, rx,&mut closed,&mut revisions,track,openings,brain,billing,shared).await;
             if *closed.borrow() || result==Err("Stopped"){return}
             let _=output.send((PRIVATE,json!({"phase":"codex","state":"offline","detail":result.err().unwrap_or(OFFLINE)}))).await;
         });
@@ -536,6 +538,7 @@ impl Link {
             queue: tx,
             task,
             brain,
+            billing,
             lane,
             route: if standby {
                 Route::Discovering
@@ -575,11 +578,18 @@ impl Link {
             self.route = Route::Live
         }
     }
-    /// Warms the other provider as soon as one of its models is chosen.
-    pub fn use_brain(&mut self, brain: Brain) {
-        if brain != self.brain && self.queue.try_send(CommandIn::Use(brain)).is_ok() {
+    /// Warms the requested provider and billing lane as soon as chosen.
+    pub fn use_route(&mut self, brain: Brain, billing: BillingMode) {
+        if (brain != self.brain || billing != self.billing)
+            && self.queue.try_send(CommandIn::Use(brain, billing)).is_ok()
+        {
             self.brain = brain;
+            self.billing = billing;
         }
+    }
+    #[allow(dead_code)]
+    pub fn use_brain(&mut self, brain: Brain) {
+        self.use_route(brain, self.billing);
     }
     pub fn refresh(&self){
         let _=self.queue.try_send(CommandIn::Refresh);
@@ -885,15 +895,39 @@ async fn gate(
     }))
 }
 
-/// ChatGPT runs on the owner's API credit when they saved a key, and on their
-/// plan when that cannot answer.
-async fn prepare(base: &Path, brain: Brain) -> Result<(Server, String, Vec<Value>)> {
-    if brain == Brain::ChatGpt && super::openai::usable(base).await {
-        if let Ok(ready) = opened(base, brain, Server::open_openai(base).await?).await {
-            return Ok(ready);
+/// Connects `brain` under `billing`:
+/// - `Plan`: uses plan login directly (skips API keys and stale `openai-dry`).
+/// - `Api`: clears stale `openai-dry` and uses Keychain API key directly.
+/// - `Auto`: uses saved API key when usable, falling back to plan.
+async fn prepare(base: &Path, brain: Brain, billing: BillingMode) -> Result<(Server, String, Vec<Value>)> {
+    if brain == Brain::ChatGpt {
+        match billing {
+            BillingMode::Plan => {
+                return opened(base, brain, Server::open_codex(base).await?).await;
+            }
+            BillingMode::Api => {
+                super::openai::clear_dry(base);
+                let has_key = tokio::task::spawn_blocking(super::openai::key_saved)
+                    .await
+                    .unwrap_or(false);
+                if !has_key {
+                    return Err("Add an OpenAI API key in Models settings");
+                }
+                return opened(base, brain, Server::open_openai(base).await?).await;
+            }
+            BillingMode::Auto => {
+                if super::openai::usable(base).await {
+                    if let Ok(srv) = Server::open_openai(base).await {
+                        if let Ok(ready) = opened(base, brain, srv).await {
+                            return Ok(ready);
+                        }
+                    }
+                }
+                return opened(base, brain, Server::open_codex(base).await?).await;
+            }
         }
     }
-    opened(base, brain, Server::open(base, brain).await?).await
+    opened(base, brain, Server::open(base, brain, billing).await?).await
 }
 async fn opened(base: &Path, brain: Brain, mut host: Server) -> Result<(Server, String, Vec<Value>)> {
     let models = list_models(&mut host).await?;
@@ -928,18 +962,65 @@ fn meter_packet(brain: Brain, left: super::allowance::Headroom) -> Value {
     json!({"phase":"meter","company":brain.company(),"left":left.left,"resets_at":left.resets_at,"window_mins":left.window_mins})
 }
 /// Connects to the other provider. The old one stays until this works.
-async fn switch(st: Arc<AppState>, tx: &Sink, to: Brain, installed: &[Brain]) -> Result<(Server, String, Vec<Value>)> {
+async fn switch(
+    st: Arc<AppState>,
+    tx: &Sink,
+    to: Brain,
+    billing: BillingMode,
+    installed: &[Brain],
+) -> Result<(Server, String, Vec<Value>)> {
     state(tx, "connecting", to.connecting()).await?;
     let (host, id, models) = tokio::select! {
         biased;
         _=interrupt::global().cancelled()=>return Err("Stopped"),
-        v=tokio::time::timeout(Duration::from_secs(45),prepare(&st.cfg.dir,to))=>v.map_err(|_|TIMEOUT)??,
+        v=tokio::time::timeout(Duration::from_secs(45),prepare(&st.cfg.dir,to,billing))=>v.map_err(|_|TIMEOUT)??,
     };
     let stats = HistoryStore::open(&st.cfg.dir).map(|db| db.summary()).unwrap_or_default();
     tx.send((PRIVATE,json!({"phase":"model_catalog","models":menu(&st.cfg.dir,to,&models,installed,host.credit),"payer":paid_by(to,host.credit),"stats":stats,
         "checked":super::picker::comparisons(&models)}))).await.map_err(|_|OFFLINE)?;
     state(tx, "ready", host.connected(to)).await?;
     Ok((host, id, models))
+}
+
+/// Decides whether a failed/unverified local model turn should auto-escalate once
+/// to a ready cloud brain. Never escalates when the owner explicitly locked Local.
+fn should_auto_escalate_local(
+    brain: Brain,
+    locked_local: bool,
+    already_escalated: bool,
+    finished_turn: bool,
+    stuck: bool,
+    verification_failed: bool,
+    hallucinated_text_only: bool,
+    repeated_input_failures: bool,
+) -> bool {
+    brain == Brain::Local
+        && !locked_local
+        && !already_escalated
+        && (!finished_turn
+            || stuck
+            || verification_failed
+            || hallucinated_text_only
+            || repeated_input_failures)
+}
+
+/// Picks the best ready cloud brain for automatic failover or local escalation.
+/// Never returns `Brain::Local` so escalation never loops back onto local.
+fn pick_escalation_cloud_brain(
+    installed: &[Brain],
+    allowance: &super::allowance::Allowance,
+    now: u64,
+    chatgpt_available: bool,
+) -> Option<Brain> {
+    [Brain::ChatGpt, Brain::Claude, Brain::Gemini]
+        .into_iter()
+        .find(|b| {
+            !allowance.out(*b, now)
+                && match *b {
+                    Brain::ChatGpt => chatgpt_available,
+                    other => installed.contains(&other),
+                }
+        })
 }
 /// Every model the owner can choose: the connected provider's, then the others'.
 /// ChatGPT's list is kept on disk so it is still there while another is connected.
@@ -988,14 +1069,40 @@ fn installed_brains() -> Vec<Brain> {
     found
 }
 async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandIn>, closed:&mut tokio::sync::watch::Receiver<bool>,
-    revisions:&mut tokio::sync::watch::Receiver<u64>,recent:Recent,openings:super::launch::Openings,mut brain:Brain,lane:Lane) -> Result<()> {
+    revisions:&mut tokio::sync::watch::Receiver<u64>,recent:Recent,openings:super::launch::Openings,mut brain:Brain,mut billing:BillingMode,lane:Lane) -> Result<()> {
     state(tx, "connecting", brain.connecting()).await?;
-    let setup = prepare(&st.cfg.dir, brain);
-    let (mut host, id, mut models) = tokio::select! {
+    let mut current_billing = billing;
+    let first_attempt = tokio::select! {
         biased;
         _=interrupt::global().cancelled()=>return Err("Stopped"),
         _=closed.changed()=>return Err("Stopped"),
-        v=tokio::time::timeout(Duration::from_secs(45),setup)=>v.map_err(|_|TIMEOUT)??,
+        v=tokio::time::timeout(Duration::from_secs(45),prepare(&st.cfg.dir, brain, billing))=>v.map_err(|_|TIMEOUT)?,
+    };
+    let (mut host, id, mut models) = match first_attempt {
+        Ok(ready) => ready,
+        Err(first_err) if brain != Brain::Local && billing == BillingMode::Auto => {
+            // In Automatic mode, never drop onto Local or fail while another cloud brain is ready.
+            let others = tokio::task::spawn_blocking(installed_brains).await.unwrap_or_default();
+            let mut fallback = Err(first_err);
+            for candidate in [Brain::ChatGpt, Brain::Claude, Brain::Gemini] {
+                if candidate == brain || (candidate != Brain::ChatGpt && !others.contains(&candidate)) {
+                    continue;
+                }
+                let attempt = tokio::select! {
+                    biased;
+                    _=interrupt::global().cancelled()=>return Err("Stopped"),
+                    _=closed.changed()=>return Err("Stopped"),
+                    v=tokio::time::timeout(Duration::from_secs(45),prepare(&st.cfg.dir, candidate, billing))=>v.map_err(|_|TIMEOUT)?,
+                };
+                if let Ok(ready) = attempt {
+                    brain = candidate;
+                    fallback = Ok(ready);
+                    break;
+                }
+            }
+            fallback?
+        }
+        Err(err) => return Err(err),
     };
     let mut allowance = super::allowance::Allowance::default();
     // The provider the owner chose. A stand-in answers only while it is spent.
@@ -1014,9 +1121,10 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
             let next = allowance.stand_in(brain, &others, now);
             spent_at_connect = Some(allowance.notice(brain, next, now));
             if let Some(next) = next {
-                let (other, thread, list) = switch(st.clone(), tx, next, &others).await?;
+                let (other, thread, list) = switch(st.clone(), tx, next, billing, &others).await?;
                 tokio::spawn(std::mem::replace(&mut host, other).shutdown());
                 (id, models, brain) = (thread, list, next);
+                current_billing = billing;
             }
         }
     }
@@ -1076,6 +1184,11 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
     let mut resend=false;
     // Said once each time the model starts to reason, until it speaks or acts.
     let mut thinking=false;
+    // Anti-hallucination and one-shot local->cloud escalation tracking per direction.
+    let mut local_click_type_failures=0u8;
+    let mut local_verified_mutations=0u32;
+    let mut local_locked_for_turn=false;
+    let mut local_escalated_for_direction=None::<u64>;
     loop {
         let working=chat.state!=State::Ready || parked.is_some() || moves.busy();
         let now=if working{request_id}else{0};
@@ -1144,14 +1257,18 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                 else{requests.recv().await}
             }=>match command{
                 None=>break,
-                Some(CommandIn::Use(wanted))=>{
+                Some(CommandIn::Use(wanted, next_billing))=>{
                     allowance.clear(wanted);
+                    if next_billing == BillingMode::Api && wanted == Brain::ChatGpt {
+                        super::openai::clear_dry(&st.cfg.dir);
+                    }
                     home=wanted;
-                    if wanted!=brain && chat.state==State::Ready && redirected.is_none() && !moves.busy(){
-                        match switch(st.clone(),tx,wanted,&installed).await{
+                    billing=next_billing;
+                    if (wanted!=brain || next_billing!=current_billing) && chat.state==State::Ready && redirected.is_none() && !moves.busy(){
+                        match switch(st.clone(),tx,wanted,billing,&installed).await{
                             Ok((next,id,list))=>{
                                 tokio::spawn(std::mem::replace(&mut host,next).shutdown());
-                                chat=Conversation::new(id);models=list;brain=wanted;catalog=LiveCatalog::new();
+                                chat=Conversation::new(id);models=list;brain=wanted;current_billing=billing;catalog=LiveCatalog::new();
                             }
                             Err(why)=>turn_state(tx,0,"ready",why).await?,
                         }
@@ -1218,7 +1335,17 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                     revisions.borrow_and_update();
                     moves.set_request_text(&text);
                     let mut preference=preference;
-                    if let Some(chosen)=Brain::of(&preference.model){home=chosen;}
+                    local_click_type_failures=0;
+                    local_verified_mutations=0;
+                    local_locked_for_turn=preference.wants_local_model();
+                    if let Some(chosen)=preference.target_brain(){home=chosen;}
+                    if preference.billing != billing {
+                        billing = preference.billing;
+                        if billing == BillingMode::Api && home == Brain::ChatGpt {
+                            super::openai::clear_dry(&st.cfg.dir);
+                        }
+                        allowance.clear(home);
+                    }
                     // A job done before runs again from memory, with no model.
                     let mut missed=None;
                     if reach.full() && art.is_none() && chat.state==State::Ready && redirected.is_none() && approval.is_none() && !moves.busy() && !interrupt::global().is_aborted(){
@@ -1264,13 +1391,13 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                         preference.model.clear();
                         preference.effort.clear();
                     }
-                    let other=Some(target).filter(|b|*b!=brain);
-                    if let Some(wanted)=other{
+                    let needs_switch = target != brain || (billing != current_billing && target != Brain::Local);
+                    if needs_switch {
                         if chat.state==State::Ready && redirected.is_none(){
-                            match switch(st.clone(),tx,wanted,&installed).await{
+                            match switch(st.clone(),tx,target,billing,&installed).await{
                                 Ok((next,id,list))=>{
                                     tokio::spawn(std::mem::replace(&mut host,next).shutdown());
-                                    chat=Conversation::new(id);models=list;brain=wanted;catalog=LiveCatalog::new();
+                                    chat=Conversation::new(id);models=list;brain=target;current_billing=billing;catalog=LiveCatalog::new();
                                 }
                                 Err(why)=>{turn_state(tx,request_id,"failed",why).await?;continue}
                             }
@@ -1735,7 +1862,13 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                                 let ok=response["result"]["success"]==true;
                                 let changes=operator::mutates(tool,&p["arguments"]);
                                 run_step(tx,request_id,if !ok{"failed"}else if changes{"done"}else{"inspected"},tool);
+                                if ok && changes {
+                                    local_verified_mutations = local_verified_mutations.saturating_add(1);
+                                }
                                 if !ok{
+                                    if matches!(tool, "Click" | "Type" | "MultiEdit" | "Key" | "Shortcut") {
+                                        local_click_type_failures = local_click_type_failures.saturating_add(1);
+                                    }
                                     operator::note_failure(&st.cfg.dir,tool,response["result"]["contentItems"].as_array().map_or(&[],Vec::as_slice));
                                 }
                                 outcome.operated(ok,changes);
@@ -1857,9 +1990,11 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                             };
                             let told=if broke{"Your OpenAI API credit is not available, so this runs on your ChatGPT plan".to_owned()}
                                 else{allowance.notice(brain,Some(next),now)};
-                            match switch(st.clone(),tx,next,&installed).await{
+                            let retry_billing = if broke { BillingMode::Plan } else { billing };
+                            match switch(st.clone(),tx,next,retry_billing,&installed).await{
                                 Ok((mut other,mut thread,mut list))=>{
                                     let (mut next,mut told)=(next,told);
+                                    let mut used_billing = retry_billing;
                                     // The plan behind a dead key may be spent too. It says so when
                                     // asked, which is far quicker than sending it the whole request.
                                     if broke{
@@ -1867,15 +2002,15 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                                             allowance.spend(next,reset,now);
                                             if let Some(stand)=allowance.stand_in(next,&installed,now){
                                                 let why=allowance.notice(next,Some(stand),now);
-                                                if let Ok((third,id,all))=switch(st.clone(),tx,stand,&installed).await{
+                                                if let Ok((third,id,all))=switch(st.clone(),tx,stand,billing,&installed).await{
                                                     tokio::spawn(std::mem::replace(&mut other,third).shutdown());
-                                                    (thread,list,next,told)=(id,all,stand,why);
+                                                    (thread,list,next,told,used_billing)=(id,all,stand,why,billing);
                                                 }
                                             }
                                         }
                                     }
                                     tokio::spawn(std::mem::replace(&mut host,other).shutdown());
-                                    chat=Conversation::new(thread);models=list;brain=next;catalog=LiveCatalog::new();
+                                    chat=Conversation::new(thread);models=list;brain=next;current_billing=used_billing;catalog=LiveCatalog::new();
                                     if let Some((mut words,root,mut preference,wire))=asked.take(){
                                         if !seen.is_empty(){words=format!("Some of this is already done on screen. Look first, then finish only what is left: {words}");}
                                         preference.model.clear();
@@ -2065,11 +2200,61 @@ async fn run(st: Arc<AppState>, tx: &Sink, mut requests: mpsc::Receiver<CommandI
                             chat.text=super::moves::reply(&chat.text,said_done,ran);
                         }
                         // A native-control hiccup does not undo work the tools already did.
+                        let action_request=outcome.action();
                         let native=desktop.problem().filter(|_|!outcome.has_operated());
-                        let proof=work.final_status().or_else(||native_error.or(native).or_else(||outcome.assess_completion(&chat.text).reason()).map(|reason|(false,reason.to_owned())))
+                        let mut proof=work.final_status().or_else(||native_error.or(native).or_else(||outcome.assess_completion(&chat.text).reason()).map(|reason|(false,reason.to_owned())))
                             .or_else(||stuck.then(||(false,"An action did not work.".to_owned())));
                         let evidence=outcome.evidence();
                         let operated=outcome.has_operated();
+                        let local_hallucinated_text_only=brain==Brain::Local
+                            && action_request
+                            && local_verified_mutations==0
+                            && changed==0
+                            && seen_words.is_none()
+                            && !operated;
+                        let local_repeated_input_failures=brain==Brain::Local && local_click_type_failures>=2;
+                        let local_verification_failed=proof.as_ref().is_some_and(|(ok,_)|!*ok);
+                        // Anti-hallucination verify gate + one-shot local->cloud auto-escalation.
+                        if should_auto_escalate_local(
+                            brain,
+                            local_locked_for_turn || home==Brain::Local,
+                            local_escalated_for_direction==Some(direction),
+                            finished_turn,
+                            stuck,
+                            local_verification_failed,
+                            local_hallucinated_text_only,
+                            local_repeated_input_failures,
+                        ) && drawing.is_none() && redirected.is_none() && direction==*revisions.borrow() {
+                            let now=super::allowance::now();
+                            let chatgpt_ready=!allowance.out(Brain::ChatGpt, now);
+                            if let Some(cloud)=pick_escalation_cloud_brain(&installed, &allowance, now, chatgpt_ready) {
+                                local_escalated_for_direction=Some(direction);
+                                if let Ok((other,thread,list))=switch(st.clone(),tx,cloud,billing,&installed).await {
+                                    tokio::spawn(std::mem::replace(&mut host,other).shutdown());
+                                    chat=Conversation::new(thread);models=list;brain=cloud;current_billing=billing;catalog=LiveCatalog::new();
+                                    current.take();desktop=Desktop::default();outcome=super::task_outcome::Outcome::default();work=Default::default();
+                                    if let Some((mut words,root,mut pref,wire))=asked.take() {
+                                        if !seen.is_empty() || ran>0 {
+                                            words=format!("The local model could not verify the previous attempt on screen. Inspect the current window first and finish what was asked: {words}");
+                                        }
+                                        pref.model.clear();
+                                        pref.effort.clear();
+                                        pref.provider.clear();
+                                        redirected=Some(CommandIn::Direction(words,root,pref,direction,None,wire,None));
+                                    }
+                                    turn_state(tx,request_id,"working",&format!("Local model missed - switched to {} to finish this", cloud.name())).await?;
+                                    continue
+                                }
+                            }
+                        }
+                        if brain==Brain::Local && (local_hallucinated_text_only || local_repeated_input_failures) {
+                            let reason = if local_locked_for_turn || home==Brain::Local {
+                                "Local model couldn't verify this action on screen"
+                            } else {
+                                "Local model couldn't verify this action on screen (no cloud account available)"
+                            };
+                            proof = Some((false, reason.to_owned()));
+                        }
                         let saved_note=work.note_result();
                         let anchor=work.anchor().or_else(||desktop.anchor());
                         let unchanged=desktop.unchanged_prior();
@@ -2165,5 +2350,51 @@ mod tests {
         assert_eq!(config["sandbox"], "read-only");
         assert_eq!(config["allowProviderModelFallback"], false);
         assert_eq!(config["ephemeral"], true);
+    }
+
+    #[test]
+    fn test_v096_local_auto_escalation_triggers_once_for_verification_failure_and_respects_local_lock() {
+        assert!(should_auto_escalate_local(
+            Brain::Local, false, false, true, false, false, true, false
+        ));
+        assert!(should_auto_escalate_local(
+            Brain::Local, false, false, true, false, false, false, true
+        ));
+        assert!(should_auto_escalate_local(
+            Brain::Local, false, false, true, true, true, false, false
+        ));
+        assert!(!should_auto_escalate_local(
+            Brain::Local, false, true, true, true, true, true, true
+        ));
+        assert!(!should_auto_escalate_local(
+            Brain::Local, true, false, true, true, true, true, true
+        ));
+        assert!(!should_auto_escalate_local(
+            Brain::Local, false, false, true, false, false, false, false
+        ));
+        assert!(!should_auto_escalate_local(
+            Brain::ChatGpt, false, false, false, true, true, true, true
+        ));
+    }
+
+    #[test]
+    fn test_v096_pick_escalation_cloud_brain_prefers_ready_cloud_and_never_loops_local() {
+        let mut allowance = super::super::allowance::Allowance::default();
+        let now = 10_000;
+        assert_eq!(
+            pick_escalation_cloud_brain(&[Brain::Claude, Brain::Local], &allowance, now, true),
+            Some(Brain::ChatGpt)
+        );
+        allowance.spend(Brain::ChatGpt, Some(now + 3600), now);
+        assert_eq!(
+            pick_escalation_cloud_brain(&[Brain::Claude, Brain::Local], &allowance, now, true),
+            Some(Brain::Claude)
+        );
+        allowance.spend(Brain::Claude, Some(now + 3600), now);
+        assert_eq!(
+            pick_escalation_cloud_brain(&[Brain::Claude, Brain::Local], &allowance, now, true),
+            None,
+            "must never loop back onto Brain::Local"
+        );
     }
 }

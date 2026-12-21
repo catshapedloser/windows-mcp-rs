@@ -8,9 +8,25 @@ import AppKit
     enum Offer {case none, invitation, held(String, Date)}
     struct Choice:Codable {
         var startup:Startup = .automatic
-        var model="",effort="",priority="speed"
+        var model="",effort="",priority="speed",billing="auto",provider=""
         var modeRevision:Int?=1
-        var preference:[String:Any]{["model":model,"effort":effort,"priority":priority]}
+        var preference:[String:Any]{
+            var dict:[String:Any]=["model":model,"effort":effort,"priority":priority,"billing":billing]
+            if !provider.isEmpty{dict["provider"]=provider}
+            return dict
+        }
+        enum CodingKeys:String,CodingKey{case startup,model,effort,priority,billing,provider,modeRevision}
+        init(){}
+        init(from decoder:Decoder) throws {
+            let c=try decoder.container(keyedBy:CodingKeys.self)
+            startup=(try? c.decode(Startup.self,forKey:.startup)) ?? .automatic
+            model=(try? c.decode(String.self,forKey:.model)) ?? ""
+            effort=(try? c.decode(String.self,forKey:.effort)) ?? ""
+            priority=(try? c.decode(String.self,forKey:.priority)) ?? "speed"
+            billing=(try? c.decode(String.self,forKey:.billing)) ?? "auto"
+            provider=(try? c.decode(String.self,forKey:.provider)) ?? ""
+            modeRevision=try? c.decode(Int.self,forKey:.modeRevision)
+        }
     }
     private static var url:URL {PilotWire.directory.appendingPathComponent("provider-choice.json")}
     private(set) var choice: Choice
@@ -42,6 +58,12 @@ import AppKit
             next.model = model["model"] as? String ?? ""
             next.effort = model["effort"] as? String ?? ""
             next.priority = model["priority"] as? String ?? "speed"
+            if let b = model["billing"] as? String, !b.isEmpty {
+                next.billing = b
+            }
+            if let p = model["provider"] as? String {
+                next.provider = p
+            }
         }
         do{
             let raw=try JSONEncoder().encode(next)
@@ -52,7 +74,7 @@ import AppKit
     }
     func start(_ app:Controller){
         guard !app.presence.held,app.connected else{return}
-        if !choice.model.isEmpty || !choice.effort.isEmpty || choice.priority != "speed"{
+        if !choice.model.isEmpty || !choice.effort.isEmpty || choice.priority != "speed" || choice.billing != "auto" || !choice.provider.isEmpty{
             app.wire.send(["kind":"preference","preference":choice.preference])
         }
         app.models.checkOtherAgents()
@@ -150,20 +172,48 @@ import AppKit
         update("On this Mac","Local controls")
         idle()
     }
-    func enableChat(sendHeld:Bool=false){
+    func enableChat(sendHeld:Bool=false,preference:[String:Any]?=nil,sendInstruction:String?=nil){
         guard connected,!presence.held,workSession.phase.available ||
             (phone.host.linked && phone.access == .tasks && providers.choice.startup == .automatic)
             else {update("Not connected","Check Pilot");return}
-        guard !agent.connected else{return}
+        if let preference {
+            _=providers.save(.automatic,model:preference)
+        } else {
+            _=providers.save(.automatic)
+        }
+        let activePref = preference ?? providers.choice.preference
+        let question = sendInstruction ?? (sendHeld ? providers.take() : nil)
+        if agent.connected {
+            wire.send(["kind":"preference","preference":activePref])
+            if let question, !question.isEmpty {
+                wire.send(["kind":"ask_held","text":question])
+            }
+            return
+        }
         let presented=providers.hasOffer
-        let question=providers.take()
         if presented{shelf.clear()}
         agentMode(.connecting)
-        update("Connecting","Your ChatGPT plan")
+        let label = providerLabel(for: activePref)
+        update("Connecting",label)
         hud.react(.thinking)
-        wire.send(["kind":"codex","on":true])
-        if sendHeld,let question{
+        wire.send(["kind":"codex","on":true,"preference":activePref])
+        if let question, !question.isEmpty {
             wire.send(["kind":"ask_held","text":question])
+        }
+    }
+    private func providerLabel(for pref:[String:Any])->String{
+        let provider=(pref["provider"] as? String ?? "").lowercased()
+        let model=(pref["model"] as? String ?? "").lowercased()
+        let billing=(pref["billing"] as? String ?? "auto").lowercased()
+        let name:String
+        if provider=="claude" || model.hasPrefix("claude-"){name="Claude"}
+        else if provider=="gemini" || model.hasPrefix("gemini-"){name="Gemini"}
+        else if provider=="local" || model.hasPrefix("holo"){name="Holo4"}
+        else{name="ChatGPT"}
+        switch billing{
+        case "api":return "\(name) API key"
+        case "plan":return "\(name) plan"
+        default:return name
         }
     }
     var idleLabel:String{

@@ -294,31 +294,223 @@ pub fn change(client_name: &str, remove: bool) -> R<&'static str> {
         "Connected. Use a new chat."
     })
 }
-/// Check the sign in through Claude Code itself. Pilot never reads the
-/// owner's secrets: Claude Code keeps them and makes every model request.
-pub(super) fn claude_cli() -> R<PathBuf> {
+/// Locates the installed Claude Code CLI binary without inspecting credentials.
+pub(super) fn claude_binary() -> R<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or(INVALID)?;
-    let path = super::which::installed(&home, "claude")?;
-    let login = "Sign in to Claude Code with a Claude account";
-    let result = Command::new(&path)
+    super::which::installed(&home, "claude").map_err(|_| "Install the Claude Code CLI to use Claude here")
+}
+
+/// Checks whether Claude Code has an active OAuth plan sign-in.
+/// Pilot never reads or prints raw credentials.
+pub(super) fn claude_oauth_logged_in(path: &Path) -> bool {
+    let Ok(result) = Command::new(path)
         .args(["auth", "status", "--json"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .map_err(|_| login)?;
-    let record: Value = serde_json::from_slice(&result.stdout).map_err(|_| login)?;
-    // Existing Claude Code authentication stays with the official interactive
-    // client. A sign-in alone is not a billing or plan check.
-    if !result.status.success()
-        || record["loggedIn"] != true
-        || !matches!(
+    else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_slice::<Value>(&result.stdout) else {
+        return false;
+    };
+    result.status.success()
+        && record["loggedIn"] == true
+        && matches!(
             record["authMethod"].as_str(),
             Some("claude.ai" | "oauth_token")
         )
+}
+
+/// Checks whether a Claude API key is saved in Keychain (never returns the secret).
+pub(super) fn claude_api_key_saved() -> bool {
+    #[cfg(target_os = "macos")]
     {
-        return Err(login);
+        if cfg!(test) {
+            return false;
+        }
+        super::wallet::saved(super::wallet::CLAUDE).is_some()
     }
-    Ok(path)
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Returns the Claude CLI path when ready for `billing`:
+/// - `Plan`: requires Claude Code OAuth login
+/// - `Api`: requires a saved Claude API key in Keychain
+/// - `Auto`: ready when EITHER Claude OAuth OR a saved Claude API key exists
+pub(super) fn claude_cli_for_billing(billing: super::picker::BillingMode) -> R<PathBuf> {
+    let path = claude_binary()?;
+    match billing {
+        super::picker::BillingMode::Plan => {
+            if claude_oauth_logged_in(&path) {
+                Ok(path)
+            } else {
+                Err("Sign in to Claude Code with a Claude account")
+            }
+        }
+        super::picker::BillingMode::Api => {
+            if claude_api_key_saved() {
+                Ok(path)
+            } else {
+                Err("Add a Claude API key in Models settings")
+            }
+        }
+        super::picker::BillingMode::Auto => {
+            if claude_api_key_saved() || claude_oauth_logged_in(&path) {
+                Ok(path)
+            } else {
+                Err("Sign in to Claude Code or add a Claude API key")
+            }
+        }
+    }
+}
+
+/// Check Claude readiness for Pilot (OAuth sign-in OR saved Claude API key in Keychain).
+pub(super) fn claude_cli() -> R<PathBuf> {
+    claude_cli_for_billing(super::picker::BillingMode::Auto)
+}
+
+/// Pure, secret-free readiness snapshot for `--provider-readiness` and Settings UI.
+/// Never reads or prints raw API keys, OAuth tokens, account IDs, or email addresses.
+pub fn provider_readiness_snapshot(
+    codex_plan_ready: bool,
+    openai_api_saved: bool,
+    openai_api_dry: bool,
+    claude_cli_installed: bool,
+    claude_plan_ready: bool,
+    claude_api_saved: bool,
+    gemini_cli_installed: bool,
+    gemini_app_installed: bool,
+    local_active_model: Option<&str>,
+    local_verified: bool,
+) -> Value {
+    let chatgpt_ready = codex_plan_ready || (openai_api_saved && !openai_api_dry) || openai_api_saved;
+    let chatgpt_status = match (codex_plan_ready, openai_api_saved, openai_api_dry) {
+        (true, true, false) => "Plan ready, API key saved",
+        (true, true, true) => "Credit dry -> Plan ready",
+        (true, false, _) => "Plan ready",
+        (false, true, false) => "API key saved",
+        (false, true, true) => "API credit dry",
+        (false, false, _) => "Needs sign-in or API key",
+    };
+    let claude_ready = claude_cli_installed && (claude_plan_ready || claude_api_saved);
+    let claude_status = match (claude_cli_installed, claude_plan_ready, claude_api_saved) {
+        (true, true, true) => "Plan ready, API key saved",
+        (true, true, false) => "Plan ready",
+        (true, false, true) => "API key saved",
+        (true, false, false) => "Needs sign-in or API key",
+        (false, _, true) => "API key saved (install Claude CLI)",
+        (false, _, false) => "Needs Claude CLI or API key",
+    };
+    let gemini_ready = gemini_cli_installed;
+    let gemini_status = match (gemini_cli_installed, gemini_app_installed) {
+        (true, _) => "Ready via Antigravity",
+        (false, true) => "Gemini app installed (install agy CLI)",
+        (false, false) => "Install Antigravity CLI",
+    };
+    let local_ready = local_active_model.is_some();
+    let local_status = match (local_active_model, local_verified) {
+        (Some(name), true) => format!("{name} verified"),
+        (Some(name), false) => format!("{name} ready"),
+        (None, _) => "No verified local model found".into(),
+    };
+    let recommended = if chatgpt_ready {
+        "chatgpt"
+    } else if claude_ready {
+        "claude"
+    } else if gemini_ready {
+        "gemini"
+    } else if local_ready {
+        "local"
+    } else {
+        "none"
+    };
+    serde_json::json!({
+        "chatgpt": {
+            "plan_ready": codex_plan_ready,
+            "api_key_saved": openai_api_saved,
+            "api_credit_dry": openai_api_dry,
+            "ready": chatgpt_ready,
+            "status": chatgpt_status,
+        },
+        "claude": {
+            "cli_installed": claude_cli_installed,
+            "plan_ready": claude_plan_ready,
+            "api_key_saved": claude_api_saved,
+            "ready": claude_ready,
+            "status": claude_status,
+        },
+        "gemini": {
+            "cli_installed": gemini_cli_installed,
+            "app_installed": gemini_app_installed,
+            "ready": gemini_ready,
+            "status": gemini_status,
+        },
+        "local": {
+            "installed": local_ready,
+            "active_model": local_active_model.unwrap_or(""),
+            "verified": local_verified,
+            "ready": local_ready,
+            "status": local_status,
+        },
+        "recommended": recommended,
+    })
+}
+
+/// Fast, non-network readiness probe across all Pilot providers (`--provider-readiness`).
+/// Never touches the network, never spends tokens, and never prints secrets.
+#[cfg(target_os = "macos")]
+pub fn provider_readiness() -> Value {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let config_dir = crate::config::config_dir();
+    let codex_installed = home
+        .as_ref()
+        .is_some_and(|h| super::which::installed(h, "codex").is_ok());
+    let codex_auth = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".codex")))
+        .map(|d| d.join("auth.json"))
+        .is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 2));
+    let codex_plan_ready = codex_installed && codex_auth;
+    let openai_api_saved = super::openai::key_saved();
+    let openai_api_dry = super::openai::is_dry(&config_dir);
+
+    let claude_bin = claude_binary().ok();
+    let claude_cli_installed = claude_bin.is_some();
+    let claude_plan_ready = claude_bin
+        .as_deref()
+        .is_some_and(claude_oauth_logged_in);
+    let claude_api_saved = claude_api_key_saved();
+
+    let gemini_cli_installed = antigravity_cli().is_ok();
+    let gemini_app_installed = Path::new("/Applications/Gemini.app").is_dir()
+        || home
+            .as_ref()
+            .is_some_and(|h| h.join("Applications/Gemini.app").is_dir());
+
+    let local_inv = super::local_models::collect_live_local_inventory(None);
+    let local_active = local_inv.active_key.as_deref();
+    let local_verified = local_inv
+        .cards
+        .iter()
+        .find(|c| c.is_active)
+        .is_some_and(|c| c.integrity_verified || c.key.to_ascii_lowercase().contains("holo-pilot-"));
+
+    provider_readiness_snapshot(
+        codex_plan_ready,
+        openai_api_saved,
+        openai_api_dry,
+        claude_cli_installed,
+        claude_plan_ready,
+        claude_api_saved,
+        gemini_cli_installed,
+        gemini_app_installed,
+        local_active,
+        local_verified,
+    )
 }
 /// Antigravity signs in through its own window, so finding it is enough here.
 pub(super) fn antigravity_cli() -> R<PathBuf> {
@@ -351,9 +543,19 @@ fn interactive_args(core: &Path, model: &str, effort: &str) -> R<Vec<String>> {
 }
 pub fn interactive_claude(launch: bool) -> R<&'static str> {
     use std::os::unix::process::CommandExt;
-    let path = claude_cli()?;
+    let path = claude_binary()?;
+    let oauth_ok = claude_oauth_logged_in(&path);
+    let api_ok = claude_api_key_saved();
     if !launch {
-        return Ok("Claude Code is signed in. No request made.");
+        return match (oauth_ok, api_ok) {
+            (true, true) => Ok("Claude Code is signed in (plan and API key ready). No request made."),
+            (true, false) => Ok("Claude Code is signed in. No request made."),
+            (false, true) => Ok("Claude API key saved in Keychain. No request made."),
+            (false, false) => Err("Sign in to Claude Code or add a Claude API key"),
+        };
+    }
+    if !oauth_ok && !api_ok {
+        return Err("Sign in to Claude Code or add a Claude API key");
     }
     if unsafe { isatty(0) } != 1 {
         return Err("Open the launcher in Terminal");
@@ -611,5 +813,38 @@ mod never_opened {
             assert!(!settings(client, &home).exists());
         }
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn test_v096_provider_readiness_reports_all_modes_without_leaking_secrets() {
+        let snap = provider_readiness_snapshot(
+            true,
+            true,
+            true,
+            true,
+            false,
+            true,
+            true,
+            false,
+            Some("holo-pilot-4b-v4"),
+            true,
+        );
+        assert_eq!(snap["chatgpt"]["plan_ready"], true);
+        assert_eq!(snap["chatgpt"]["api_key_saved"], true);
+        assert_eq!(snap["chatgpt"]["api_credit_dry"], true);
+        assert_eq!(snap["chatgpt"]["status"], "Credit dry -> Plan ready");
+        assert_eq!(snap["claude"]["plan_ready"], false);
+        assert_eq!(snap["claude"]["api_key_saved"], true);
+        assert_eq!(snap["claude"]["ready"], true);
+        assert_eq!(snap["claude"]["status"], "API key saved");
+        assert_eq!(snap["gemini"]["ready"], true);
+        assert_eq!(snap["local"]["active_model"], "holo-pilot-4b-v4");
+        assert_eq!(snap["local"]["verified"], true);
+        assert_eq!(snap["recommended"], "chatgpt");
+
+        let serialized = snap.to_string();
+        for forbidden in ["sk-", "sk-ant-", "AIza", "Bearer ", "oauth_client_secret"] {
+            assert!(!serialized.contains(forbidden), "readiness JSON must never contain {forbidden}");
+        }
     }
 }

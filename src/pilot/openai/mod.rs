@@ -35,6 +35,25 @@ fn dry(dir: &Path) -> bool {
         .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < LEFT_ALONE))
 }
 
+/// True when a prior OpenAI API credit refusal is still within the cooldown window.
+pub fn is_dry(dir: &Path) -> bool {
+    dry(dir)
+}
+
+/// Clears any stale `openai-dry` marker so an explicit API switch or newly saved key
+/// is tried immediately.
+pub fn clear_dry(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(DRY));
+}
+
+/// True when an OpenAI API key is saved in Keychain (never returns the key itself).
+pub fn key_saved() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    wallet::saved(wallet::OPENAI).is_some()
+}
+
 /// Whether there is a saved key worth trying before the ChatGPT plan.
 pub async fn usable(dir: &Path) -> bool {
     // Tests must never spend the owner's credit.
