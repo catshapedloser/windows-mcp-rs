@@ -718,6 +718,160 @@ pub fn verify_model_file_before_boot(gguf_path: &Path) -> Result<bool, String> {
     verify_model_file_before_boot_with_strict(gguf_path, strict)
 }
 
+/// Directory name checked under external mounted volumes for verified NVMe hot-tier mirrors.
+pub const HOT_TIER_DIR_NAME: &str = "Pilot-Models-Hot";
+
+/// Discovers an external NVMe hot-tier root directory from an optional `PILOT_LOCAL_MODEL_HOT_DIR`
+/// override or (when unset) by scanning mounted volumes under `volumes_root` for `Pilot-Models-Hot`.
+/// Explicit `"0" | "off" | "none" | "false"` disables hot-tier mirroring cleanly for matched A/B tests.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn discover_hot_tier_root_from(
+    env_override: Option<&str>,
+    volumes_root: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "none" | "false") {
+            return None;
+        }
+        let p = PathBuf::from(raw);
+        return p.is_dir().then_some(p);
+    }
+    let vroot = volumes_root?;
+    let mut vols: Vec<PathBuf> = std::fs::read_dir(vroot)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    vols.sort();
+    for vol in vols {
+        for cand in [
+            vol.join(HOT_TIER_DIR_NAME),
+            vol.join("AI").join(HOT_TIER_DIR_NAME),
+        ] {
+            if cand.is_dir() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the active hot-tier root directory on this machine.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn discover_hot_tier_root() -> Option<PathBuf> {
+    let env_val = std::env::var("PILOT_LOCAL_MODEL_HOT_DIR").ok();
+    #[cfg(target_os = "macos")]
+    let volumes_root = Some(Path::new("/Volumes"));
+    #[cfg(not(target_os = "macos"))]
+    let volumes_root: Option<&Path> = None;
+    discover_hot_tier_root_from(env_val.as_deref(), volumes_root)
+}
+
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+}
+
+/// Resolves an optional verified NVMe hot-tier mirror for `(primary_gguf, primary_mmproj)`.
+/// Strictly validates BOTH hot files as regular non-symlink files against the primary folder's
+/// authoritative `scorecard.json` (exact byte counts, FIPS SHA-256, `pair_source_id`, and version
+/// tag lock). Any unmount, missing file, symlink, or mismatch falls back safely to `"primary"`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn resolve_verified_hot_tier_pair(
+    primary_gguf: &Path,
+    primary_mmproj: &Path,
+    hot_root: Option<&Path>,
+) -> (PathBuf, PathBuf, &'static str) {
+    let fallback = || (primary_gguf.to_path_buf(), primary_mmproj.to_path_buf(), "primary");
+    let Some(hot_root) = hot_root.filter(|p| p.is_dir()) else {
+        return fallback();
+    };
+    let Some(primary_dir) = primary_gguf.parent() else {
+        return fallback();
+    };
+    let Ok(raw_sc) = std::fs::read_to_string(primary_dir.join("scorecard.json")) else {
+        return fallback();
+    };
+    let Ok(sc) = serde_json::from_str::<DiskScorecard>(&raw_sc) else {
+        return fallback();
+    };
+    let (Some(exp_g_bytes), Some(exp_g_sha), Some(exp_m_bytes), Some(exp_m_sha)) = (
+        sc.expected_gguf_bytes,
+        sc.expected_gguf_sha256,
+        sc.expected_mmproj_bytes,
+        sc.expected_mmproj_sha256,
+    ) else {
+        return fallback();
+    };
+    let (Some(gguf_name), Some(mmproj_name)) = (primary_gguf.file_name(), primary_mmproj.file_name())
+    else {
+        return fallback();
+    };
+
+    let mut folder_candidates: Vec<PathBuf> = Vec::with_capacity(3);
+    if let Some(dir_name) = primary_dir.file_name() {
+        folder_candidates.push(hot_root.join(dir_name));
+    }
+    if !sc.key.trim().is_empty() {
+        let by_key = hot_root.join(sc.key.trim());
+        if !folder_candidates.contains(&by_key) {
+            folder_candidates.push(by_key);
+        }
+    }
+    folder_candidates.push(hot_root.to_path_buf());
+
+    let prov = super::local_slot_pin::ScorecardProvenance {
+        key: sc.key,
+        frozen_37_pass: sc.frozen_37_pass,
+        frozen_37_harm: sc.frozen_37_harm,
+        screenspot_2look_pct: sc.screenspot_2look_pct,
+        expected_gguf_bytes: exp_g_bytes,
+        expected_gguf_sha256: exp_g_sha,
+    };
+
+    for dir in folder_candidates {
+        let hot_gguf = dir.join(gguf_name);
+        let hot_mmproj = dir.join(mmproj_name);
+        if !is_regular_non_symlink_file(&hot_gguf) || !is_regular_non_symlink_file(&hot_mmproj) {
+            continue;
+        }
+        let g_ok = matches!(
+            super::local_slot_pin::verify_gguf_file_against_scorecard(&hot_gguf, &prov),
+            super::local_slot_pin::ProvenanceVerdict::VerifiedReady
+        );
+        if !g_ok {
+            continue;
+        }
+        let m_ok = matches!(
+            super::local_slot_pin::verify_mmproj_file_against_pair(
+                &hot_gguf,
+                &hot_mmproj,
+                Some(exp_m_bytes),
+                Some(exp_m_sha.as_str()),
+                sc.pair_source_id.as_deref(),
+                sc.mmproj_source_id.as_deref(),
+            ),
+            super::local_slot_pin::ProvenanceVerdict::VerifiedReady
+        );
+        if m_ok {
+            return (hot_gguf, hot_mmproj, "nvme_hot_mirror");
+        }
+    }
+    fallback()
+}
+
+/// Convenience wrapper resolving the active verified hot-tier mirror for `llama-server` boot.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn resolve_verified_hot_tier_pair_for_boot(
+    primary_gguf: &Path,
+    primary_mmproj: &Path,
+) -> (PathBuf, PathBuf, &'static str) {
+    let root = discover_hot_tier_root();
+    resolve_verified_hot_tier_pair(primary_gguf, primary_mmproj, root.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1081,5 +1235,89 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_v094_hot_tier_mirror_verifies_sha256_rejects_tamper_and_falls_back() {
+        let base = std::env::temp_dir().join(format!(
+            "pilot_hot_tier_v094_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let primary_dir = base.join("primary").join("holo-pilot-4b-v4");
+        let vols_dir = base.join("fake_volumes");
+        let hot_root = vols_dir.join("FastExt").join(HOT_TIER_DIR_NAME);
+        let hot_dir = hot_root.join("holo-pilot-4b-v4");
+        std::fs::create_dir_all(&primary_dir).unwrap();
+        std::fs::create_dir_all(&hot_dir).unwrap();
+
+        let gguf_bytes = b"holo-v4-weights-demo";
+        let mm_bytes = b"mmproj-v4-f16-demo";
+        let p_gguf = primary_dir.join("Holo-Pilot-4B-v4-Q4_K_M.gguf");
+        let p_mm = primary_dir.join("mmproj-Holo-Pilot-4B-v4-F16.gguf");
+        std::fs::write(&p_gguf, gguf_bytes).unwrap();
+        std::fs::write(&p_mm, mm_bytes).unwrap();
+
+        let (_, g_sha) = super::super::local_slot_pin::sha256_file(&p_gguf).unwrap();
+        let (_, m_sha) = super::super::local_slot_pin::sha256_file(&p_mm).unwrap();
+        std::fs::write(
+            primary_dir.join("scorecard.json"),
+            serde_json::json!({
+                "key": "holo-pilot-4b-v4",
+                "frozen_37_pass": 33,
+                "frozen_37_harm": 0,
+                "screenspot_2look_pct": 80.0,
+                "total_gb": 3.41,
+                "expected_gguf_bytes": gguf_bytes.len(),
+                "expected_gguf_sha256": g_sha,
+                "expected_mmproj_bytes": mm_bytes.len(),
+                "expected_mmproj_sha256": m_sha,
+                "pair_source_id": "v4-gs3",
+                "mmproj_source_id": "v4-gs3"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1) Auto-discovery finds <vols_dir>/FastExt/Pilot-Models-Hot AND <vols_dir>/<Vol>/AI/Pilot-Models-Hot;
+        //    explicit "off" disables it cleanly for matched A/B testing.
+        assert_eq!(
+            discover_hot_tier_root_from(None, Some(&vols_dir)),
+            Some(hot_root.clone())
+        );
+        let vols_ai_dir = base.join("fake_volumes_ai");
+        let ai_hot_root = vols_ai_dir.join("ExtNvme").join("AI").join(HOT_TIER_DIR_NAME);
+        std::fs::create_dir_all(&ai_hot_root).unwrap();
+        assert_eq!(
+            discover_hot_tier_root_from(None, Some(&vols_ai_dir)),
+            Some(ai_hot_root)
+        );
+        assert_eq!(
+            discover_hot_tier_root_from(Some("off"), Some(&vols_dir)),
+            None
+        );
+
+        // 2) Missing mirror files -> safe fallback to primary.
+        let (rg, rm, tier) = resolve_verified_hot_tier_pair(&p_gguf, &p_mm, Some(&hot_root));
+        assert_eq!((rg, rm, tier), (p_gguf.clone(), p_mm.clone(), "primary"));
+
+        // 3) Matching regular files -> promotes cleanly to nvme_hot_mirror.
+        let h_gguf = hot_dir.join("Holo-Pilot-4B-v4-Q4_K_M.gguf");
+        let h_mm = hot_dir.join("mmproj-Holo-Pilot-4B-v4-F16.gguf");
+        std::fs::write(&h_gguf, gguf_bytes).unwrap();
+        std::fs::write(&h_mm, mm_bytes).unwrap();
+        let (rg2, rm2, tier2) = resolve_verified_hot_tier_pair(&p_gguf, &p_mm, Some(&hot_root));
+        assert_eq!((rg2, rm2, tier2), (h_gguf.clone(), h_mm.clone(), "nvme_hot_mirror"));
+
+        // 4) Tampered hot GGUF -> fail closed back to primary.
+        std::fs::write(&h_gguf, b"TAMPERED-v4-weights!").unwrap();
+        let (rg3, rm3, tier3) = resolve_verified_hot_tier_pair(&p_gguf, &p_mm, Some(&hot_root));
+        assert_eq!((rg3, rm3, tier3), (p_gguf.clone(), p_mm.clone(), "primary"));
+
+        // 5) Unmounted / None hot root -> safe fallback to primary.
+        let (rg4, rm4, tier4) = resolve_verified_hot_tier_pair(&p_gguf, &p_mm, None);
+        assert_eq!((rg4, rm4, tier4), (p_gguf, p_mm, "primary"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

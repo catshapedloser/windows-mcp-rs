@@ -6245,7 +6245,12 @@ pub async fn local_only(
     let host_ok = matches!(host_name, "localhost" | "127.0.0.1" | "[::1]");
     let proxied = ["x-forwarded-for", "x-forwarded-host", "forwarded", "tailscale-user-login", "tailscale-funnel-request", "cf-connecting-ip"].iter().any(|h| hd.contains_key(*h));
     if !peer.ip().is_loopback() || !host_ok || proxied {
-        return (StatusCode::FORBIDDEN, "the /ui dashboard is only available on this computer (http://127.0.0.1:<port>/ui)").into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            [(header::CACHE_CONTROL, "no-store")],
+            "the /ui dashboard is only available on this computer (http://127.0.0.1:<port>/ui)",
+        )
+            .into_response();
     }
     // Enforce CSRF Origin guard for mutating methods BEFORE Axum runs body/Json<T> extractors
     // so cross-origin POSTs with empty or malformed JSON still fail closed with 403, not 422/400.
@@ -6264,7 +6269,11 @@ pub async fn local_only(
             }
         }
     }
-    next.run(req).await
+    let mut resp = next.run(req).await;
+    resp.headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert_with(|| header::HeaderValue::from_static("no-store"));
+    resp
 }
 
 
@@ -7103,7 +7112,8 @@ mod w29_ui_tests {
             .unwrap();
         assert_eq!(r_evil.status(), reqwest::StatusCode::FORBIDDEN);
 
-        // Same-origin POST with unknown field proceeds past CSRF and fails with 422 (deny_unknown_fields).
+        // Same-origin POST with unknown field proceeds past CSRF and fails with 422 (deny_unknown_fields)
+        // AND still carries Cache-Control: no-store enforced by local_only middleware.
         let r_422 = client
             .post(&url)
             .header(header::ORIGIN, format!("http://127.0.0.1:{}", addr.port()))
@@ -7113,6 +7123,25 @@ mod w29_ui_tests {
             .await
             .unwrap();
         assert_eq!(r_422.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            r_422.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        // Same-origin malformed JSON fails with 400 AND still carries Cache-Control: no-store.
+        let r_400 = client
+            .post(&url)
+            .header(header::ORIGIN, format!("http://127.0.0.1:{}", addr.port()))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{malformed")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_400.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            r_400.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
 
         // Same-origin valid payload with optional wait=true succeeds with 200.
         let r_ok = client

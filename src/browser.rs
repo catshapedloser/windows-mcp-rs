@@ -441,7 +441,22 @@ impl WsCdp {
         Ok(this)
     }
 
+    fn set_socket_timeout(&mut self, timeout_ms: u64) {
+        self.timeout_ms = timeout_ms;
+        if let Some(sock) = self.sock.as_ref() {
+            crate::cdp_pool::configure_tcp_stream(sock.get_ref(), timeout_ms);
+        }
+    }
+
     fn is_stale_error(e: &str) -> bool {
+        // Never treat a slow-page / renderer-boot SO_RCVTIMEO read timeout as a stale pooled
+        // socket, or call_pipeline / eval_raw will reconnect and double-wait the full timeout.
+        if e.contains("timed out")
+            || e.contains("Resource temporarily unavailable")
+            || e.contains("WouldBlock")
+        {
+            return false;
+        }
         e.contains("cdp send")
             || e.contains("cdp read")
             || e.contains("Session with given id")
@@ -551,7 +566,7 @@ impl WsCdp {
     }
 
     fn read_response_for(&mut self, id: i64, method: &str) -> Result<Value, String> {
-        let deadline = Instant::now() + Duration::from_millis(self.timeout_ms.max(12_000));
+        let deadline = Instant::now() + Duration::from_millis(self.timeout_ms.max(1_500));
         loop {
             if Instant::now() > deadline {
                 return Err(format!("cdp {method} timed out"));
@@ -679,7 +694,7 @@ impl WsCdp {
         let start_id = self.next_id;
         let n = calls.len();
         self.next_id += n as i64;
-        let deadline = Instant::now() + Duration::from_millis(self.timeout_ms.max(12_000));
+        let deadline = Instant::now() + Duration::from_millis(self.timeout_ms.max(1_500));
         let mut buf = std::mem::take(&mut self.tx_buf);
         let write_res: Result<(), String> = (|| {
             let sid = self.session_id.as_deref();
@@ -935,6 +950,8 @@ impl WsCdp {
 
     /// Installs the resident `globalThis.__wmcp` v2 helper runtime once per pooled session
     /// (plus `Page.addScriptToEvaluateOnNewDocument` so subsequent navigations stay warm at 0 RTTs).
+    /// Bounds setup pipeline timeout to 2,500ms so a mid-navigation renderer swap never stalls
+    /// for 12-28s, and reconnects cleanly before fallback evaluation if the pipeline drops a reply.
     fn ensure_helpers(&mut self) -> Result<(), String> {
         if (self.enabled_domains & crate::cdp_pool::DOMAIN_HELPERS) != 0 {
             return Ok(());
@@ -950,7 +967,11 @@ impl WsCdp {
         }
         batch.push(("Page.addScriptToEvaluateOnNewDocument", json!({"source": WMCP_HELPERS_JS})));
         batch.push(("Runtime.evaluate", json!({"expression": WMCP_HELPERS_JS, "returnByValue": true})));
-        if self.call_pipeline(&batch).is_ok() {
+        let orig_timeout = self.timeout_ms;
+        self.set_socket_timeout(orig_timeout.min(2_500));
+        let pipe_res = self.call_pipeline(&batch);
+        self.set_socket_timeout(orig_timeout);
+        if pipe_res.is_ok() {
             if need_page {
                 self.enabled_domains |= crate::cdp_pool::DOMAIN_PAGE;
             }
@@ -959,6 +980,13 @@ impl WsCdp {
             }
             self.enabled_domains |= crate::cdp_pool::DOMAIN_HELPERS;
             return Ok(());
+        }
+        // Pipeline timed out or lost a reply during initial tab commit: discard the desynchronized
+        // socket and reconnect cleanly before installing helpers.
+        if self.poisoned {
+            self.poisoned = false;
+            self.reconnect_once()?;
+            self.set_socket_timeout(orig_timeout);
         }
         self.eval_value(WMCP_HELPERS_JS, false)?;
         self.enabled_domains |= crate::cdp_pool::DOMAIN_HELPERS;
@@ -4720,43 +4748,69 @@ fn sanitize_cdp_new_url(raw: &str) -> String {
 }
 
 /// Ensures a newly created tab commits `target_url` (and triggers `Page.navigate` once if
-/// custom-profile headless Chrome leaves the fresh target on `about:blank`), eliminating
-/// an extra `Browser(action="navigate")` round trip.
+/// custom-profile headless Chrome leaves the fresh target on `about:blank`), pre-warming
+/// `globalThis.__wmcp` helpers on the pooled socket when committed and discarding the socket
+/// cleanly if initial renderer startup timed out (never returning a desynchronized socket).
 fn await_opened_tab_ready(port: u16, target_id: &str, target_url: &str) -> String {
     let want = target_url.trim();
     if want.is_empty() || want == "about:blank" || target_id.is_empty() {
         return want.to_string();
     }
     let tab_ws = format!("ws://127.0.0.1:{port}/devtools/page/{target_id}");
-    let Ok(mut sess) = WsCdp::connect(&tab_ws, 2500) else {
+    let Ok(mut sess) = WsCdp::connect(&tab_ws, 1_500) else {
         return want.to_string();
     };
     let start = Instant::now();
-    let deadline = start + Duration::from_millis(2500);
+    let deadline = start + Duration::from_millis(3_500);
     let mut nudged_nav = false;
+    let mut committed = false;
     let mut cur_url = want.to_string();
     const OPEN_READY_JS: &str =
         "JSON.stringify({r:document.readyState||'',u:location.href||''})";
     let mut poll_ms = 15u64;
     while Instant::now() < deadline {
-        if let Ok(Value::String(s)) = sess.eval_value(OPEN_READY_JS, false) {
-            if let Ok(d) = serde_json::from_str::<Value>(&s) {
-                let u = d["u"].as_str().unwrap_or("");
-                let r = d["r"].as_str().unwrap_or("");
-                if !u.is_empty() && u != "about:blank" {
-                    cur_url = u.to_string();
-                    if r == "complete" || r == "interactive" {
-                        break;
+        match sess.eval_value(OPEN_READY_JS, false) {
+            Ok(Value::String(s)) => {
+                if let Ok(d) = serde_json::from_str::<Value>(&s) {
+                    let u = d["u"].as_str().unwrap_or("");
+                    let r = d["r"].as_str().unwrap_or("");
+                    if !u.is_empty() && u != "about:blank" {
+                        cur_url = u.to_string();
+                        if r == "complete" || r == "interactive" {
+                            committed = true;
+                            break;
+                        }
+                    } else if !nudged_nav && start.elapsed() >= Duration::from_millis(350) {
+                        let _ = sess.call("Page.navigate", json!({"url": want}));
+                        sess.execution_context_id = None;
+                        nudged_nav = true;
                     }
-                } else if !nudged_nav && start.elapsed() >= Duration::from_millis(100) {
-                    let _ = sess.call("Page.navigate", json!({"url": want}));
-                    sess.execution_context_id = None;
-                    nudged_nav = true;
                 }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                // Socket timed out or reset while Chrome booted the first renderer: reconnect
+                // cleanly if budget remains rather than returning a desynchronized socket.
+                if Instant::now() + Duration::from_millis(300) >= deadline {
+                    sess.poisoned = true;
+                    break;
+                }
+                if sess.reconnect_once().is_err() {
+                    sess.poisoned = true;
+                    break;
+                }
+                sess.set_socket_timeout(1_500);
             }
         }
         std::thread::sleep(Duration::from_millis(poll_ms));
         poll_ms = (poll_ms + 15).min(60);
+    }
+    if committed {
+        // Pre-warm helpers on the already-open committed socket so the immediate follow-up
+        // burst/click/read starts at 0 setup RTTs.
+        let _ = sess.ensure_helpers();
+    } else {
+        sess.poisoned = true;
     }
     sess.close();
     cur_url
@@ -5712,6 +5766,19 @@ Footer: Terms | Privacy | Status | Docs | Copyright 2026";
             sanitize_cdp_new_url("http://127.0.0.1:8197/form?a=1&b=two words\r\nX-Injected: 1"),
             "http://127.0.0.1:8197/form?a=1&b=two%20words"
         );
+    }
+
+    #[test]
+    fn test_v094_cdp_is_stale_error_excludes_read_timeouts() {
+        assert!(!WsCdp::is_stale_error(
+            "cdp read pipeline: Resource temporarily unavailable (os error 35)"
+        ));
+        assert!(!WsCdp::is_stale_error("cdp pipeline timed out"));
+        assert!(!WsCdp::is_stale_error("cdp read Runtime.evaluate: WouldBlock"));
+        assert!(WsCdp::is_stale_error("cdp read pipeline: Connection reset by peer"));
+        assert!(WsCdp::is_stale_error("cdp send Runtime.evaluate: Broken pipe"));
+        assert!(WsCdp::is_stale_error("Target closed"));
+        assert!(WsCdp::is_stale_error("Session with given id not found"));
     }
 
 }

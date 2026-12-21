@@ -241,12 +241,17 @@ type Shared = Arc<Mutex<Option<Runner>>>;
 fn end_leftover(files: &Files) {
     let pid_path = state_file(PID);
     let Some(pid) = std::fs::read_to_string(&pid_path).ok().and_then(|s| s.trim().parse::<i32>().ok()) else { return };
+    let model_name = files
+        .model
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| files.model.to_string_lossy().into_owned());
     let ours = std::process::Command::new("/bin/ps")
         .args(["-p", &pid.to_string(), "-o", "command="])
         .output()
         .is_ok_and(|out| {
             let command = String::from_utf8_lossy(&out.stdout);
-            command.contains("llama-server") && command.contains(&*files.model.to_string_lossy())
+            command.contains("llama-server") && command.contains(&model_name)
         });
     if ours {
         unsafe { libc::kill(pid, libc::SIGKILL) };
@@ -337,10 +342,24 @@ async fn ready(runner: &Shared) -> Result<(String, String), String> {
         return Ok((r.url.clone(), r.key.clone()));
     }
     let files = files().ok_or("The local model is not on this Mac.")?;
-    super::local_models::verify_model_pair_before_boot(&files.model, &files.projector)
-        .map_err(|why| format!("Refusing to boot local GGUF pair ({why})."))?;
+    let m_check = files.model.clone();
+    let p_check = files.projector.clone();
+    let (boot_model, boot_proj, _tier) = tokio::task::spawn_blocking(move || {
+        super::local_models::verify_model_pair_before_boot(&m_check, &p_check)
+            .map_err(|why| format!("Refusing to boot local GGUF pair ({why})."))?;
+        Ok::<_, String>(super::local_models::resolve_verified_hot_tier_pair_for_boot(
+            &m_check, &p_check,
+        ))
+    })
+    .await
+    .map_err(|e| format!("verify_model_pair_before_boot join error: {e}"))??;
+    let boot_files = Files {
+        server: files.server,
+        model: boot_model,
+        projector: boot_proj,
+    };
     let log_path = state_file("llama.log");
-    let mut started = spawn(&files, &log_path)?;
+    let mut started = spawn(&boot_files, &log_path)?;
     let web = web();
     let began = Instant::now();
     loop {
@@ -564,6 +583,10 @@ pub async fn run_local_probe(
         &files.model,
         &files.projector,
     )?;
+    let (_, _, storage_tier) = super::local_models::resolve_verified_hot_tier_pair_for_boot(
+        &files.model,
+        &files.projector,
+    );
     let verify_ms = t_verify.elapsed().as_millis() as u64;
 
     let runner = Shared::default();
@@ -671,6 +694,8 @@ pub async fn run_local_probe(
         "mmproj_file": mmproj_name,
         "verified_sha256": verified_sha256,
         "pair_lock_ok": true,
+        "storage_tier": storage_tier,
+        "load_mode": resolve_llama_load_mode(),
         "server_args": flags::SERVER_ARGS,
         "verify_ms": verify_ms,
         "boot_ms": boot_ms,
@@ -713,6 +738,7 @@ struct WarmTelemetry {
     mmproj_file: Option<String>,
     ttl_secs: u64,
     load_mode: &'static str,
+    storage_tier: &'static str,
     started_epoch_ms: u64,
     last_used_epoch_ms: u64,
     warm_hits: u64,
@@ -733,6 +759,7 @@ impl Default for WarmTelemetry {
             mmproj_file: None,
             ttl_secs: resolve_warm_ttl_secs(),
             load_mode: resolve_llama_load_mode(),
+            storage_tier: "primary",
             started_epoch_ms: 0,
             last_used_epoch_ms: 0,
             warm_hits: 0,
@@ -884,12 +911,21 @@ async fn ensure_warm_supervisor_with_epoch(
     let t_verify = Instant::now();
     let model_for_verify = files.model.clone();
     let proj_for_verify = files.projector.clone();
-    let verified_sha256 = tokio::task::spawn_blocking(move || {
-        super::local_models::verify_model_pair_before_boot(&model_for_verify, &proj_for_verify)
-    })
-    .await
-    .map_err(|e| format!("verify_model_pair_before_boot join error: {e}"))?
-    .map_err(|why| format!("Refusing to boot local GGUF pair ({why})."))?;
+    let (verified_sha256, boot_model, boot_proj, storage_tier) =
+        tokio::task::spawn_blocking(move || {
+            let v = super::local_models::verify_model_pair_before_boot(
+                &model_for_verify,
+                &proj_for_verify,
+            )
+            .map_err(|why| format!("Refusing to boot local GGUF pair ({why})."))?;
+            let (bm, bp, tier) = super::local_models::resolve_verified_hot_tier_pair_for_boot(
+                &model_for_verify,
+                &proj_for_verify,
+            );
+            Ok::<_, String>((v, bm, bp, tier))
+        })
+        .await
+        .map_err(|e| format!("verify_model_pair_before_boot join error: {e}"))??;
     let verify_ms = t_verify.elapsed().as_millis() as u64;
 
     if *cancel_rx.borrow() != boot_epoch {
@@ -975,8 +1011,16 @@ async fn ensure_warm_supervisor_with_epoch(
 
     let t_boot = Instant::now();
     let log_path = state_file("llama.log");
+    let boot_files = Files {
+        server: files.server.clone(),
+        model: boot_model,
+        projector: boot_proj,
+    };
+    if let Ok(mut t) = sup.telemetry.lock() {
+        t.storage_tier = storage_tier;
+    }
     let (mut started, bound_port) = match spawn_on_port(
-        &files,
+        &boot_files,
         &log_path,
         Some(desired_port),
         ttl_secs.max(5),
@@ -1072,6 +1116,7 @@ async fn ensure_warm_supervisor_with_epoch(
         "model_file": model_file,
         "mmproj_file": mmproj_file,
         "load_mode": load_mode,
+        "storage_tier": storage_tier,
         "pair_lock_ok": true,
         "verified_sha256": verified_sha256,
         "started_epoch_ms": now,
@@ -1117,6 +1162,7 @@ async fn ensure_warm_supervisor_with_epoch(
         t.mmproj_file = Some(mmproj_file);
         t.ttl_secs = ttl_secs;
         t.load_mode = load_mode;
+        t.storage_tier = storage_tier;
         t.started_epoch_ms = now;
         t.last_used_epoch_ms = now;
         t.cold_boots = next_gen;
@@ -1426,6 +1472,7 @@ pub fn warm_supervisor_status_json() -> Value {
         "mmproj_file": t.mmproj_file,
         "ttl_secs": t.ttl_secs,
         "load_mode": t.load_mode,
+        "storage_tier": t.storage_tier,
         "idle_secs": idle_secs,
         "warm_hits": t.warm_hits,
         "cold_boots": t.cold_boots,
