@@ -124,7 +124,8 @@ final class Hands: XCTestCase {
                     defer { Pill.say(self.halted ? "stopped" : "ready") }
                     return self.guarded {
                         Trace.shared.forget()
-                        var reply = try self.acts.run(lines, frame: body["frame"] as? String)
+                        let recordReel = body["record_reel"] as? Bool ?? false
+                        var reply = try self.acts.run(lines, frame: body["frame"] as? String, recordReel: recordReel)
                         if body["see"] as? Bool ?? Acts.drawn(lines), let picture = self.acts.seen() { reply["see"] = picture }
                         // Said on the reply, so an agent cannot take a cut short batch for a fault to retry.
                         if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
@@ -152,7 +153,8 @@ final class Hands: XCTestCase {
                     return self.guarded {
                         Trace.shared.forget()
                         let stopOnDrift = body["stop_on_drift"] as? Bool ?? true
-                        var reply = try self.acts.runBatch(steps: steps, frame: body["frame"] as? String, stopOnDrift: stopOnDrift)
+                        let recordReel = body["record_reel"] as? Bool ?? false
+                        var reply = try self.acts.runBatch(steps: steps, frame: body["frame"] as? String, stopOnDrift: stopOnDrift, recordReel: recordReel)
                         if body["see"] as? Bool == true, let picture = self.acts.seen() { reply["see"] = picture }
                         if self.halted { reply["notes"] = (reply["notes"] as? [String] ?? []) + [Self.stopped] }
                         if let id = body["id"] { reply["id"] = id }

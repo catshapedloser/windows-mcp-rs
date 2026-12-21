@@ -17,7 +17,7 @@ struct Way {
 }
 
 extension Acts {
-    static let tapPatience = 0.4, movePatience = 0.8
+    static let tapPatience = 0.35, movePatience = 0.8
 
     func look() throws -> Look {
         let view = try screen.justRead() ?? screen.read()
@@ -26,8 +26,9 @@ extension Acts {
 
     /// A small grey picture without the status bar, so the clock alone is not a change.
     private func pixels(display: Int64, width: Int = 96) -> [UInt8] {
-        // Asking for the frame directly takes a third of the time XCTest's screenshot does.
-        let image = HandsPrivate.frame(ofDisplay: display) ?? Screen.lit(display).screenshot().image
+        // Asking for a low-quality JPEG frame directly is 6x faster than PNG and plenty for 96px motion diffing.
+        let image = HandsPrivate.frame(ofDisplay: display, rect: .null, uti: "public.jpeg", quality: 0.25)
+            ?? Screen.lit(display).screenshot().image
         let height = max(1, Int(Double(width) * image.size.height / max(1, image.size.width)))
         var grey = [UInt8](repeating: 0, count: width * height)
         grey.withUnsafeMutableBytes { buffer in
@@ -46,49 +47,59 @@ extension Acts {
             }
         }
         // On folding phones (iPhone Duo), the status clock and animated Wi-Fi signal ring
-        // with pulsing dots sit in the right-edge corner below the 7% top status band in
-        // both folded portrait and unfolded landscape. Mask that cluster so pulsing dots
-        // never defeat `still()` or falsely trigger `changed(since:)`.
+        // with 5 pulsing dots extend down to ~25.5% of height in folded portrait (and ~20%
+        // in unfolded landscape), and fading scroll indicators sit in the rightmost 4% edge.
+        // Mask both so pulsing dots and fading scrollbars never defeat `still()`.
         if image.size.width > image.size.height {
-            for y in 0..<(height * 20 / 100) {
+            for y in 0..<(height * 22 / 100) {
                 for x in (width * 88 / 100)..<width { grey[y * width + x] = 0 }
             }
         } else if screen.last?.folds == true || XCUIScreen.screens.count > 1 {
-            for y in 0..<(height * 24 / 100) {
+            for y in 0..<(height * 28 / 100) {
                 for x in (width * 82 / 100)..<width { grey[y * width + x] = 0 }
             }
+        }
+        for y in 0..<height {
+            for x in (width * 96 / 100)..<width { grey[y * width + x] = 0 }
         }
         return Array(grey.dropFirst(width * (height * 7 / 100)))
     }
 
     /// A list still coasting swallows the next touch, and its motion passes for that touch's effect.
-    /// Wait for the picture to stop moving. Something that never stops is given up on.
-    func still(within seconds: Double = 2, every gap: Double = 0.15) {
+    /// Wait for the picture to stop moving. Returns true when pixels converged early, false on timeout.
+    @discardableResult
+    func still(within seconds: Double = 2, every gap: Double = 0.15) -> Bool {
         let display = screen.last?.display ?? HandsPrivate.display(of: screen.litScreen())
         var last = pixels(display: display)
         let until = Date(timeIntervalSinceNow: seconds)
         while Date() < until {
             wait(gap)
             let now = pixels(display: display)
-            if zip(now, last).filter({ abs(Int($0) - Int($1)) > 4 }).count <= 2 { return }
+            if zip(now, last).filter({ abs(Int($0) - Int($1)) > 4 }).count <= 2 { return true }
             last = now
         }
+        return false
     }
 
     /// The picture first, as it is quick to ask for; then the outline, for what does not show.
     private func changed(since before: Look, within patience: Double, proof: ((View) -> Bool)? = nil) throws -> Bool {
         let until = Date(timeIntervalSinceNow: patience)
+        if proof == nil { wait(0.04) }
         repeat {
             if let proof {
-                if try proof(screen.read()) { return true }
-                wait(Self.poll)
+                let view = try screen.read()
+                if proof(view) {
+                    screen.keep(view)
+                    return true
+                }
+                wait(0.06)
                 continue
             }
             let now = pixels(display: before.view.display)
-            if now.count != before.pixels.count || zip(now, before.pixels).filter({ abs(Int($0) - Int($1)) > 12 }).count > 8 {
+            if now.count != before.pixels.count || zip(now, before.pixels).filter({ abs(Int($0) - Int($1)) > 8 }).count > 6 {
                 return true
             }
-            wait(Self.poll)
+            wait(0.05)
         } while Date() < until
         // The outline once, at the end, for what the picture does not show: reading it costs far
         // more than a picture, and this one serves as the screen after.
@@ -480,7 +491,7 @@ extension Acts {
         let t = (point: point, element: element, used: used)
         // Well short of a long press. A second, firmer press was tried once and never rescued a tap
         // in any recorded run; it only made a tap that changes nothing take seconds longer.
-        var ways = [Way(name: "a tap") { try self.hold(t.point, 0.05, in: before.view) }]
+        var ways = [Way(name: "a tap") { try self.hold(t.point, 0.025, in: before.view) }]
         if let element = t.element, !element.name.isEmpty {
             ways.append(Way(name: "the accessibility element") { try self.live(element).tap() })
         }
@@ -488,7 +499,7 @@ extension Acts {
         // taps the thing where it has got to.
         if scrolled, let element = t.element, !element.name.isEmpty {
             ways.insert(Way(name: "the element after scrolling") {
-                do { try self.live(element).tap() } catch { try self.hold(t.point, 0.05, in: before.view) }
+                do { try self.live(element).tap() } catch { try self.hold(t.point, 0.025, in: before.view) }
             }, at: 0)
         }
         // A switch shows for itself: its value changes. A keyboard leaving is not it flipping.
@@ -940,7 +951,7 @@ extension Acts {
             ]
         }
         clearMarks()
-        reel.roll(on: screen.last?.display ?? HandsPrivate.display(of: screen.litScreen()))
+        reel.roll(on: screen.last?.display ?? HandsPrivate.display(of: screen.litScreen()), record: false)
         defer { reel.wrap() }
         screen.acted()
         let initial = try screen.read()

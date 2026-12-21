@@ -59,7 +59,25 @@ pub struct LocalSwitcherInventory {
     #[serde(default)]
     pub sha256_cache: serde_json::Value,
     #[serde(default)]
+    pub warm_supervisor: serde_json::Value,
+    #[serde(default)]
     pub refreshing: bool,
+}
+
+/// Cross-platform warm local supervisor status snapshot (`127.0.0.1:8089` on macOS).
+pub fn warm_supervisor_status_json() -> serde_json::Value {
+    #[cfg(target_os = "macos")]
+    {
+        super::local::warm_supervisor_status_json()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        serde_json::json!({
+            "supported": false,
+            "state": "unsupported",
+            "port": 8089,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -289,6 +307,7 @@ pub fn build_local_switcher_inventory(
         cards,
         kv_slots: super::local_slot_pin::local_kv_slots_status_json(),
         sha256_cache: super::local_slot_pin::sha256_cache_status_json(),
+        warm_supervisor: warm_supervisor_status_json(),
         refreshing: false,
     }
 }
@@ -491,6 +510,7 @@ impl SingleFlightLocalInventory {
             snap.refreshing = true;
             snap.kv_slots = super::local_slot_pin::local_kv_slots_status_json();
             snap.sha256_cache = super::local_slot_pin::sha256_cache_status_json();
+            snap.warm_supervisor = warm_supervisor_status_json();
             return snap;
         }
         LocalSwitcherInventory {
@@ -500,6 +520,7 @@ impl SingleFlightLocalInventory {
             cards: Vec::new(),
             kv_slots: super::local_slot_pin::local_kv_slots_status_json(),
             sha256_cache: super::local_slot_pin::sha256_cache_status_json(),
+            warm_supervisor: warm_supervisor_status_json(),
             refreshing: true,
         }
     }
@@ -546,8 +567,9 @@ impl SingleFlightLocalInventory {
         {
             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if st.generation >= target_gen {
-                if let Some(ref snap) = st.last_snapshot {
-                    return snap.clone();
+                if let Some(mut snap) = st.last_snapshot.clone() {
+                    snap.warm_supervisor = warm_supervisor_status_json();
+                    return snap;
                 }
             }
         }
@@ -556,8 +578,9 @@ impl SingleFlightLocalInventory {
 
         let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if st.generation >= target_gen {
-            if let Some(ref snap) = st.last_snapshot {
-                return snap.clone();
+            if let Some(mut snap) = st.last_snapshot.clone() {
+                snap.warm_supervisor = warm_supervisor_status_json();
+                return snap;
             }
         }
         Self::pending_fallback(st.last_snapshot.clone().or(cached_copy))

@@ -49,12 +49,12 @@ final class Acts {
     }
 
     /// Runs lines in order and stops at the first that fails, then reports the screen once.
-    func run(_ lines: [String], frame: String? = nil) throws -> [String: Any] {
+    func run(_ lines: [String], frame: String? = nil, recordReel: Bool = false) throws -> [String: Any] {
         let start = Date()
         let lines = Self.joined(lines)
         // A batch that only draws adds to what is already drawn.
         if !lines.allSatisfy(Self.keepsMarks) { clearMarks() }
-        reel.roll(on: screen.last?.display ?? HandsPrivate.display(of: screen.litScreen()))
+        reel.roll(on: screen.last?.display ?? HandsPrivate.display(of: screen.litScreen()), record: recordReel)
         defer { reel.wrap() }
         let before = screen.last
         held = before?.elements ?? []
@@ -113,7 +113,11 @@ final class Acts {
                 }
                 // Marks are a picture laid over the screen. Anything else in this batch needs the screen back.
                 if !Self.keepsMarks(line) { clearMarks() }
-                if before2 == nil { before2 = try underMarks ?? screen.read() }
+                if before2 == nil {
+                    let pre = try underMarks ?? screen.read()
+                    screen.keep(pre)
+                    before2 = pre
+                }
                 // A proof further down is measured from the screen as it is before this.
                 if number < lastProof, Self.does(line), !film.isOpen {
                     _ = try screen.read()
@@ -290,11 +294,17 @@ final class Acts {
 
     private func ms(_ from: Date, _ to: Date) -> Int { Int(to.timeIntervalSince(from) * 1000) }
 
-    /// Read until two reads agree, so a list still coasting is waited out. An unchanged screen this early may only mean the app has not reacted yet.
+    /// Read until screen is still and layout agrees. Early-exits on a single AX read when
+    /// `still()` already converged and the hierarchy changed from `before`.
     func settled(since: Date, before: View?) throws -> View {
         // Reading in the middle of a transition is slow and soon out of date.
-        still(within: 0.8, every: 0.06)
+        let converged = still(within: 0.45, every: 0.04)
         var previous = try screen.read()
+        let firstChanged = before.map { $0.lines != previous.lines || $0.bundle != previous.bundle } ?? true
+        if converged, firstChanged {
+            screen.keep(previous)
+            return previous
+        }
         while Date().timeIntervalSince(since) < Self.settle {
             wait(Self.poll)
             let next = try screen.read()
@@ -305,6 +315,7 @@ final class Acts {
             }
             previous = next
         }
+        screen.keep(previous)
         return previous
     }
 
@@ -514,7 +525,7 @@ final class Acts {
     /// `read_value`, `assert_screen`, `screen_delta`, `home`, `edge_back`, plus legacy `wait`/`key`/`expect`/`gone`),
     /// blocks recursive `batch` & unknown verbs pre-flight, checks `0 ms` `stopRequested()` + `permission_alert`
     /// before EVERY step, halts fail-closed on `secure_field_blocked` or step failure, and returns per-step results + `frame_id`.
-    func runBatch(steps: [[String: Any]], frame: String? = nil, stopOnDrift: Bool = true) throws -> [String: Any] {
+    func runBatch(steps: [[String: Any]], frame: String? = nil, stopOnDrift: Bool = true, recordReel: Bool = false) throws -> [String: Any] {
         guard !steps.isEmpty, steps.count <= 16 else {
             throw ActError(why: "batch needs between 1 and 16 steps")
         }
@@ -562,7 +573,7 @@ final class Acts {
         }
         let start = Date()
         clearMarks()
-        reel.roll(on: screen.last?.display ?? HandsPrivate.display(of: screen.litScreen()))
+        reel.roll(on: screen.last?.display ?? HandsPrivate.display(of: screen.litScreen()), record: recordReel)
         defer { reel.wrap() }
         let prior = screen.last
         held = prior?.elements ?? []
@@ -693,7 +704,7 @@ final class Acts {
                     let timeoutMs = (step["timeout_ms"] as? NSNumber)?.intValue
                     let intervalMs = (step["interval_ms"] as? NSNumber)?.intValue
                     label = "wait_for \(mode ?? (text != nil ? "appear" : "disappear"))"
-                    let res = try waitFor(text: text, gone: goneText, mode: mode, timeout: timeout, timeoutMs: timeoutMs, intervalMs: intervalMs)
+                    let res = try waitFor(text: text, gone: goneText, mode: mode, timeout: timeout, timeoutMs: timeoutMs, intervalMs: intervalMs, reuseRecent: true)
                     if res["ok"] as? Bool != true {
                         stoppedReason = (res["stopped_reason"] as? String) ?? "timeout"
                         stepSummary["ok"] = false
@@ -767,7 +778,7 @@ final class Acts {
                     let mustNotContain = step["must_not_contain"] as? [String] ?? []
                     let expectedApp = step["expected_app"] as? String
                     label = "assert_screen"
-                    let res = try assertScreenAction(mustContain: mustContain, mustNotContain: mustNotContain, expectedApp: expectedApp)
+                    let res = try assertScreenAction(mustContain: mustContain, mustNotContain: mustNotContain, expectedApp: expectedApp, reuseRecent: true)
                     if res["ok"] as? Bool != true || res["passed"] as? Bool != true {
                         stoppedReason = (res["stopped_reason"] as? String) ?? "assert_failed"
                         let fails = res["failed_checks"] as? [String] ?? ["assertion failed"]
@@ -850,22 +861,23 @@ final class Acts {
                 if failed != nil { break }
                 if let note, !note.isEmpty { notes.append(note) }
                 if !sameAsBefore && op != "wait" { actedAt = Date() }
-                if !sameAsBefore { screen.acted() }
+                let nextOp = index + 1 < steps.count
+                    ? (steps[index + 1]["op"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    : ""
+                let driftChecked = ["type", "scroll", "wait", "press_keys"].contains(op)
+                let preserveForWait = nextOp == "wait_for" && !driftChecked
+                if !sameAsBefore && !preserveForWait { screen.acted() }
                 if let issue = issues.first { throw ActError(why: issue) }
                 mirror()
                 done.append(label)
                 completed += 1
                 let mid: View
-                let nextOp = index + 1 < steps.count
-                    ? (steps[index + 1]["op"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                    : ""
-                let driftChecked = ["type", "scroll", "wait", "press_keys"].contains(op)
                 if !sameAsBefore && op != "wait" && index + 1 < steps.count {
-                    if nextOp == "wait_for" && !driftChecked {
+                    if preserveForWait {
                         // Next step immediately polls for the expected transition; skip redundant pre-wait settle/read.
-                        mid = preView
+                        mid = screen.justRead() ?? preView
                     } else {
-                        still(within: 0.45, every: 0.05)
+                        still(within: 0.35, every: 0.04)
                         mid = try screen.read()
                         screen.keep(mid)
                     }
@@ -1005,7 +1017,8 @@ final class Acts {
         mode rawMode: String? = nil,
         timeout rawTimeout: Double? = nil,
         timeoutMs rawTimeoutMs: Int? = nil,
-        intervalMs rawIntervalMs: Int? = nil
+        intervalMs rawIntervalMs: Int? = nil,
+        reuseRecent: Bool = false
     ) throws -> [String: Any] {
         let modeNorm = rawMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let wantText = rawText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1053,8 +1066,14 @@ final class Acts {
         let intervalSec = Double(min(max(rawIntervalMs ?? 250, 100), 1_000)) / 1000.0
         let start = Date()
         let deadline = start.addingTimeInterval(cappedTimeout)
-        screen.acted()
-        let initial = try screen.read()
+        let initial: View
+        if reuseRecent, let cached = screen.justRead(), -cached.at.timeIntervalSinceNow < 0.25 {
+            initial = cached
+        } else {
+            screen.acted()
+            initial = try screen.read()
+            screen.keep(initial)
+        }
         var latest = initial
         var prevFrameID: String? = nil
         var polls = 0
@@ -1226,7 +1245,8 @@ final class Acts {
     func assertScreenAction(
         mustContain rawContain: [String],
         mustNotContain rawNotContain: [String],
-        expectedApp rawExpectedApp: String?
+        expectedApp rawExpectedApp: String?,
+        reuseRecent: Bool = false
     ) throws -> [String: Any] {
         let contain = rawContain.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         let notContain = rawNotContain.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
@@ -1249,9 +1269,14 @@ final class Acts {
                 "ms": ms(start, Date()),
             ]
         }
-        screen.acted()
-        let view = try screen.read()
-        screen.keep(view)
+        let view: View
+        if reuseRecent, let cached = screen.justRead(), -cached.at.timeIntervalSinceNow < 0.25 {
+            view = cached
+        } else {
+            screen.acted()
+            view = try screen.read()
+            screen.keep(view)
+        }
         let maskedSecure = view.elements.filter { !$0.helper && ($0.secure || $0.kind == "securefield") }.count
         if let asked = Risk.permission(view.openings) {
             return [
@@ -2075,7 +2100,7 @@ final class Acts {
         } else if let recent = screen.justRead(),
                   recent.lines != initial.lines || recent.bundle != initial.bundle {
             // `system("back")` already proved the screen transition via `attempt(..., proof:)`.
-            still(within: 0.35, every: 0.05)
+            still(within: 0.25, every: 0.04)
             after = try screen.read()
         } else {
             after = try settled(since: acted, before: initial)

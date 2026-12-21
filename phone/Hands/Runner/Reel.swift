@@ -1,4 +1,5 @@
 import UIKit
+import XCTest
 
 /// The screen as it goes by. Frames are taken off the main thread while something is happening,
 /// so what showed between the picture before and the picture after is not lost.
@@ -14,6 +15,9 @@ final class Reel {
     private var started = Date(), until = Date.distantPast
     private var display: Int64 = 0
     private var filming = false
+    /// Background filming is opt-in per action (or active during watch/stream) so default
+    /// /act and /batch calls never contend on screenDataSource XPC with the main thread.
+    private var enabled = false
     private var gap = 0.05
     private var idling = false
     private var changed = Date.distantPast
@@ -28,10 +32,16 @@ final class Reel {
     /// Which screen the live feed shows when nothing is being filmed.
     func watch(_ display: Int64) { locked { self.display = display } }
 
-    /// Starts a new reel. It films until `wrap`.
-    func roll(on display: Int64) {
+    /// Starts a new reel when `record` is requested (or during explicit watch).
+    func roll(on display: Int64, record: Bool = false) {
         let start: Bool = locked {
             self.display = display
+            self.enabled = record
+            guard record else {
+                frames = []
+                until = .distantPast
+                return false
+            }
             (frames, started, until) = ([], Date(), .distantFuture)
             defer { filming = true }
             return !filming
@@ -40,7 +50,11 @@ final class Reel {
     }
 
     /// Films a little longer, for what the last action sets off, then stops.
-    func wrap(after seconds: Double = 0.4) { locked { until = Date(timeIntervalSinceNow: seconds) } }
+    func wrap(after seconds: Double = 0.4) {
+        locked {
+            if enabled { until = Date(timeIntervalSinceNow: seconds) }
+        }
+    }
 
     var count: Int { locked { frames.count } }
     var quiet: Bool { Passing.quiet(locked { frames }.map(\.mark)) }
@@ -54,7 +68,7 @@ final class Reel {
 
     /// Films for `seconds` with nobody acting. Blocks its caller, so never the main thread.
     func watch(for seconds: Double, on display: Int64) {
-        roll(on: display)
+        roll(on: display, record: true)
         locked { idling = true }
         defer { locked { idling = false } }
         Thread.sleep(forTimeInterval: seconds)
@@ -90,20 +104,20 @@ final class Reel {
 
     private func add(_ image: UIImage, to reel: Date) {
         let at = -reel.timeIntervalSinceNow
+        // The small grey mark comes straight from the frame, and the card's hole is blanked in it.
+        // The thumbnail is only drawn for a frame that is kept.
+        let mark = Self.mark(image, blanking: Card.hole)
+        let fresh: Bool = locked {
+            // A new reel may have started while this frame was being taken.
+            guard reel == started else { return false }
+            if let last = frames.last, !Self.differs(last.mark, mark) { return false }
+            return true
+        }
+        guard fresh else { return }
         let size = CGSize(width: Self.width, height: (Self.width * image.size.height / max(1, image.size.width)).rounded())
         let small = UIGraphicsImageRenderer(size: size, format: Self.flat).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }
-        // The card's ripples are not something that happened in the app.
-        let mark = Self.mark(Card.hole.map { hole in
-            UIGraphicsImageRenderer(size: size, format: Self.flat).image { context in
-                small.draw(at: .zero)
-                context.fill(CGRect(x: hole.minX * size.width, y: hole.minY * size.height,
-                                    width: hole.width * size.width, height: hole.height * size.height))
-            }
-        } ?? small)
         locked {
-            // A new reel may have started while this frame was being taken.
             guard reel == started else { return }
-            if let last = frames.last, !Self.differs(last.mark, mark) { return }
             changed = Date()
             frames.append(Frame(at: at, picture: small, mark: mark))
             // The first stays: it is how things were.
@@ -119,7 +133,7 @@ final class Reel {
     }
 
     /// A small grey picture without the status bar, so the clock alone is not a change.
-    private static func mark(_ image: UIImage) -> [UInt8] {
+    private static func mark(_ image: UIImage, blanking hole: CGRect? = nil) -> [UInt8] {
         let width = 64
         let height = max(1, Int(Double(width) * image.size.height / max(1, image.size.width)))
         var grey = [UInt8](repeating: 0, count: width * height)
@@ -129,6 +143,23 @@ final class Reel {
                                           bitmapInfo: CGImageAlphaInfo.none.rawValue),
                   let picture = image.cgImage else { return }
             context.draw(picture, in: CGRect(x: 0, y: 0, width: width, height: height))
+            // The card's ripples are not something that happened in the app.
+            if let hole {
+                context.setFillColor(gray: 0, alpha: 1)
+                context.fill(CGRect(x: hole.minX * CGFloat(width), y: (1 - hole.maxY) * CGFloat(height),
+                                    width: hole.width * CGFloat(width), height: hole.height * CGFloat(height)))
+            }
+        }
+        // Mask the folding-phone top-right status clock and pulsing Wi-Fi radar dots so
+        // static screens never trigger 20 Hz thumbnail redraws.
+        if image.size.width > image.size.height {
+            for y in 0..<(height * 22 / 100) {
+                for x in (width * 88 / 100)..<width { grey[y * width + x] = 0 }
+            }
+        } else if XCUIScreen.screens.count > 1 {
+            for y in 0..<(height * 28 / 100) {
+                for x in (width * 82 / 100)..<width { grey[y * width + x] = 0 }
+            }
         }
         // The buffer's first row is the top of the picture.
         return Array(grey.dropFirst(width * (height * 7 / 100)))
@@ -139,6 +170,21 @@ final class Reel {
         var changed = 0
         for i in a.indices where abs(Int(a[i]) - Int(b[i])) > 10 { changed += 1 }
         return changed > 2
+    }
+
+    /// The kept frames of this reel as motion JPEG parts, each carrying when it was taken (epoch
+    /// milliseconds), at the size they are kept: 220 wide, never zoomed. What the change tracker
+    /// reads after an act, so it follows what the act filmed and not a timer of its own.
+    func parts() -> Data {
+        let (all, began) = locked { (frames, started) }
+        var out = Data()
+        for frame in all {
+            guard let jpeg = frame.picture.jpegData(compressionQuality: 0.6) else { continue }
+            let at = Int((began.timeIntervalSince1970 + frame.at) * 1000)
+            out.append(Data("--frame\r\nX-At: \(at)\r\nContent-Length: \(jpeg.count)\r\n\r\n".utf8))
+            out.append(jpeg); out.append(Data("\r\n".utf8))
+        }
+        return out
     }
 
     /// The frames as one picture, in order, each marked with when it was: cheap to look at.
@@ -167,10 +213,18 @@ final class Reel {
 
     /// Feeds motion JPEG parts to `send` until it refuses or `stop` says so.
     func live(until stop: () -> Bool, send: (Data) -> Bool) {
+        var sent: [UInt8] = []
+        var lastSent = Date.distantPast
         while !stop() {
             let going: Bool = autoreleasepool {
-                guard let image = HandsPrivate.frame(ofDisplay: locked { display }),
-                      let jpeg = image.jpegData(compressionQuality: 0.4) else { return true }
+                guard let image = HandsPrivate.frame(ofDisplay: locked { display }) else { return true }
+                // A still screen is sent once a second, not at every look.
+                let grey = Self.mark(image)
+                // Exactly equal, not "close enough": a few typed letters move only a pixel or two of the small mark.
+                if grey == sent, Date().timeIntervalSince(lastSent) < 1 { return true }
+                guard let jpeg = image.jpegData(compressionQuality: 0.4) else { return true }
+                sent = grey
+                lastSent = Date()
                 var part = Data("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: \(jpeg.count)\r\n\r\n".utf8)
                 part.append(jpeg)
                 part.append(Data("\r\n".utf8))

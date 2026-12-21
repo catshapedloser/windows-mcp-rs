@@ -150,6 +150,9 @@ fn main() {
         let mut prompt: Option<String> = None;
         let mut vision_prompt: Option<String> = None;
         let mut image_path: Option<std::path::PathBuf> = None;
+        let mut warm_rounds: usize = 1;
+        let mut warm_ttl: Option<u64> = None;
+        let mut test_idle_ttl = false;
         let mut i = 2usize;
         while i < argv.len() {
             match argv[i].as_str() {
@@ -165,6 +168,18 @@ fn main() {
                     vision_prompt = Some(argv[i + 1].clone());
                     i += 2;
                 }
+                "--warm-rounds" if i + 1 < argv.len() => {
+                    warm_rounds = argv[i + 1].parse::<usize>().unwrap_or(1);
+                    i += 2;
+                }
+                "--warm-ttl" if i + 1 < argv.len() => {
+                    warm_ttl = argv[i + 1].parse::<u64>().ok();
+                    i += 2;
+                }
+                "--test-idle-ttl" => {
+                    test_idle_ttl = true;
+                    i += 1;
+                }
                 other if prompt.is_none() && !other.starts_with("--") => {
                     prompt = Some(other.to_string());
                     i += 1;
@@ -178,10 +193,13 @@ fn main() {
                 .enable_all()
                 .build()
                 .expect("local-probe tokio runtime");
-            match rt.block_on(pilot::local::run_local_probe(
+            match rt.block_on(pilot::local::run_local_probe_ex(
                 prompt.as_deref(),
                 image_path.as_deref(),
                 vision_prompt.as_deref(),
+                warm_rounds,
+                warm_ttl,
+                test_idle_ttl,
             )) {
                 Ok(v) => {
                     println!("{}", serde_json::to_string(&v).unwrap_or_else(|_| "{}".into()));
@@ -194,17 +212,17 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+            return;
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (prompt, vision_prompt, image_path);
+            let _ = (prompt, vision_prompt, image_path, warm_rounds, warm_ttl, test_idle_ttl);
             println!(
                 "{}",
                 serde_json::json!({"ok": false, "error": "local_probe_supported_on_macos_only"})
             );
             std::process::exit(1);
         }
-        return;
     }
     if argv.get(1).map(String::as_str) == Some("--spoke-status") {
         let cfg_path = config::config_dir().join("config.toml");
@@ -823,6 +841,7 @@ async fn serve(mut cfg: config::Config, front: Front) {
                 .route("/ui/diagnostics", get(ui::diagnostics))
                 .route("/ui/spoke", get(ui::get_spoke_status))
                 .route("/ui/local-models", get(ui::get_local_models))
+                .route("/ui/local-models/warm", post(ui::post_local_models_warm))
                 .route("/ui/fleet", get(ui::get_fleet_drawer))
                 .route("/ui/efficiency", get(ui::get_efficiency_ledger))
                 .route("/ui/phone-command", post(ui::post_phone_command))
@@ -923,8 +942,33 @@ async fn serve(mut cfg: config::Config, front: Front) {
         state.cfg.public_url.as_deref().unwrap_or("-")
     );
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server");
+    #[cfg(target_os = "macos")]
+    {
+        let _ = pilot::local::stop_warm_supervisor("server_shutdown").await;
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            let _ = sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 async fn log_req(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {

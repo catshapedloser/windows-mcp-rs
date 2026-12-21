@@ -24,6 +24,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (long long)displayOf:(XCUIScreen *)screen;
 /// The display as it is now. Safe to call off the main thread.
 + (nullable UIImage *)frameOfDisplay:(long long)display;
+/// Parameterized frame capture (rect = CGRectNull for full display). Safe to call off the main thread.
++ (nullable UIImage *)frameOfDisplay:(long long)display rect:(CGRect)rect uti:(NSString *)uti quality:(CGFloat)quality;
 + (nullable NSString *)lock;
 /// XCTest holds an app being opened until it reports itself idle. Hands watches the picture
 /// instead, so that wait is turned off. False when this Xcode no longer has it.

@@ -182,6 +182,86 @@ pub async fn get_spoke_status(
         .into_response()
 }
 
+#[derive(Deserialize)]
+pub struct LocalModelsWarmReq {
+    #[serde(default = "default_warm_action")]
+    pub action: String,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub vision_prompt: Option<String>,
+}
+
+fn default_warm_action() -> String {
+    "status".into()
+}
+
+/// Local-only bounded warm local `Holo-Pilot-4B` supervisor endpoint (`POST /ui/local-models/warm`).
+/// Guarded by `ui::local_only` + `check_ui_auth(..., true)` with `Cache-Control: no-store`.
+pub async fn post_local_models_warm(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<LocalModelsWarmReq>,
+) -> Response {
+    if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
+        return resp;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let img = req
+            .image_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        match crate::pilot::local::run_warm_ui_action(
+            &req.action,
+            req.ttl_secs,
+            req.prompt.as_deref(),
+            img.as_deref(),
+            req.vision_prompt.as_deref(),
+        )
+        .await
+        {
+            Ok(val) => (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(val),
+            )
+                .into_response(),
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(json!({
+                    "ok": false,
+                    "error": err,
+                    "warm_supervisor": crate::pilot::local_models::warm_supervisor_status_json(),
+                })),
+            )
+                .into_response(),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = req;
+        (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({
+                "ok": false,
+                "error": "warm_local_supervisor_supported_on_macos_only",
+                "warm_supervisor": crate::pilot::local_models::warm_supervisor_status_json(),
+            })),
+        )
+            .into_response()
+    }
+}
+
 pub async fn get_local_models(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -1152,6 +1232,10 @@ pub async fn post_privacy_wipe(
         &st.cfg.dir,
         req.include_checkpoints,
     );
+    #[cfg(target_os = "macos")]
+    let warm_local_stopped = crate::pilot::local::stop_warm_supervisor("privacy_wipe").await;
+    #[cfg(not(target_os = "macos"))]
+    let warm_local_stopped = json!({"stopped": false, "reason": "unsupported"});
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
@@ -1159,6 +1243,7 @@ pub async fn post_privacy_wipe(
             "ok": true,
             "receipt": receipt,
             "shield": shield,
+            "warm_local_stopped": warm_local_stopped,
         })),
     )
         .into_response()

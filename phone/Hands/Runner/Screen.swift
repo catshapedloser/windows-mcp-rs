@@ -172,8 +172,9 @@ final class Screen {
 
     /// What is in front, remembered for a moment: finding out costs a fifth of a second when the
     /// system is listed as active beside an app, and one action reads the screen several times.
+    private static let springboardApp = XCUIApplication(bundleIdentifier: Screen.springboard)
     private var recent: (pids: [Int], bundle: String, at: Date)?
-    private static let recentFor = 0.6
+    private static let recentFor = 0.35
 
     /// Anything that was just done may have changed what is in front.
     func acted() { (recent, kept) = (nil, nil) }
@@ -185,9 +186,10 @@ final class Screen {
 
     func frontBundle() -> String {
         // Opening or leaving the hosting app changes no process, so it is part of the key.
-        let pids = HandsPrivate.activePIDs().map(\.intValue).sorted() + (Self.hostInFront ? [-1] : [])
+        let rawPIDs = HandsPrivate.activePIDs().map(\.intValue)
+        let pids = rawPIDs.sorted() + (Self.hostInFront ? [-1] : [])
         if let recent, recent.pids == pids, -recent.at.timeIntervalSinceNow < Self.recentFor { return recent.bundle }
-        let bundle = front(of: HandsPrivate.activePIDs().map(\.intValue))
+        let bundle = front(of: rawPIDs)
         recent = (pids, bundle, Date())
         return bundle
     }
@@ -204,8 +206,7 @@ final class Screen {
     }
 
     var alertUp: Bool {
-        guard let board = try? XCUIApplication(bundleIdentifier: Self.springboard).snapshot() else { return false }
-        return Self.holds(.alert, in: board)
+        Self.springboardApp.alerts.firstMatch.exists
     }
 
     private func front(of pids: [Int]) -> String {
@@ -218,15 +219,10 @@ final class Screen {
         if bundles.count > 1 {
             // Several are active, for example an app under a system alert.
             let app = bundles.first { $0.bundle != Self.springboard }
-            // One snapshot when the system has to be looked at: asking window by window takes seconds.
-            let board = { try? XCUIApplication(bundleIdentifier: Self.springboard).snapshot() }
-            // The last read says which display is lit, without taking another picture.
+            // Targeted alert existence check avoids serializing the entire Home Screen tree on folding phones.
             if XCUIScreen.screens.count > 1 {
-                // Asking what is at a point only looks at the main display, and on a folding phone it
-                // names the home screen over a full screen app once the app is turned. There the app
-                // drops out of the active list when the system covers it, so only an alert is left.
-                if let board = board(), Self.holds(.alert, in: board) { return Self.springboard }
-            } else if let size = last?.size ?? board().map({ Self.bounds(of: $0).size }) {
+                if Self.springboardApp.alerts.firstMatch.exists { return Self.springboard }
+            } else if let size = last?.size ?? (try? Self.springboardApp.snapshot()).map({ Self.bounds(of: $0).size }) {
                 let hit = HandsPrivate.pid(at: CGPoint(x: size.width / 2, y: size.height / 2))
                 if let found = bundles.first(where: { $0.pid == hit }) { return found.bundle }
             }

@@ -77,7 +77,7 @@ static id<HandsDevice> Device(void) { return (id<HandsDevice>)XCUIDevice.sharedD
 static BOOL Spin(BOOL *done, NSTimeInterval seconds) {
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];
     while (!*done && until.timeIntervalSinceNow > 0) {
-        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]];
+        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.001]];
     }
     return *done;
 }
@@ -167,11 +167,11 @@ static NSString *Synthesize(NSArray<XCPointerEventPath *> *paths, long long disp
     return Synthesize(@[ path ], display, orientation, 10);
 }
 
-+ (UIImage *)frameOfDisplay:(long long)display {
++ (UIImage *)frameOfDisplay:(long long)display rect:(CGRect)rect uti:(NSString *)uti quality:(CGFloat)quality {
     id<HandsEncoding> encoding = [(id<HandsEncoding>)[NSClassFromString(@"XCTImageEncoding") alloc]
-        initWithUniformTypeIdentifier:@"public.jpeg" compressionQuality:0.5];
+        initWithUniformTypeIdentifier:uti compressionQuality:quality];
     id<HandsShotRequest> request = [(id<HandsShotRequest>)[NSClassFromString(@"XCTScreenshotRequest") alloc]
-        initWithScreenID:display rect:CGRectNull encoding:encoding];
+        initWithScreenID:display rect:rect encoding:encoding];
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block UIImage *picture = nil;
     [[Device() screenDataSource] requestScreenshotWithRequest:request withReply:^(id<HandsShot> shot, NSError *error) {
@@ -179,6 +179,10 @@ static NSString *Synthesize(NSArray<XCPointerEventPath *> *paths, long long disp
         dispatch_semaphore_signal(done);
     }];
     return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0 ? picture : nil;
+}
+
++ (UIImage *)frameOfDisplay:(long long)display {
+    return [self frameOfDisplay:display rect:CGRectNull uti:@"public.jpeg" quality:0.5];
 }
 
 + (long long)displayOf:(XCUIScreen *)screen {

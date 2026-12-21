@@ -305,6 +305,83 @@ pub fn plan_chunk_act_windows(calls: &[QueuedCall]) -> Vec<Vec<CoalescedStep>> {
     windows
 }
 
+/// Live `Batch(chunk_act=true)` chunk window descriptor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveChunkWindow {
+    pub window_idx: usize,
+    pub step_indices: Vec<usize>,
+    pub is_commit_barrier: bool,
+}
+
+/// Partitioned live `Batch` execution plan under `ChunkAct` + `RTC`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveChunkPlan {
+    pub windows: Vec<LiveChunkWindow>,
+    pub commit_barriers: usize,
+    pub rtc_generation: u64,
+}
+
+/// Partitions raw MCP `Batch` JSON steps into safe `ChunkAct` windows (up to `CHUNK_ACT_MAX_STEPS`
+/// safe reversible/read-only steps per window) while isolating every `RiskClass::Committing` step
+/// behind an explicit single-step commit barrier.
+pub fn plan_live_batch_chunks(steps: &[Value]) -> LiveChunkPlan {
+    let mut windows: Vec<LiveChunkWindow> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut commit_barriers = 0usize;
+
+    for (idx, step) in steps.iter().enumerate() {
+        let tool = step.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+        let args = step.get("args").unwrap_or(&Value::Null);
+        let risk = classify_step_risk(tool, args);
+        if !can_bundle_in_chunk_act(risk) {
+            if !cur.is_empty() {
+                windows.push(LiveChunkWindow {
+                    window_idx: windows.len(),
+                    step_indices: std::mem::take(&mut cur),
+                    is_commit_barrier: false,
+                });
+            }
+            commit_barriers += 1;
+            windows.push(LiveChunkWindow {
+                window_idx: windows.len(),
+                step_indices: vec![idx],
+                is_commit_barrier: true,
+            });
+            continue;
+        }
+        cur.push(idx);
+        if cur.len() >= CHUNK_ACT_MAX_STEPS {
+            windows.push(LiveChunkWindow {
+                window_idx: windows.len(),
+                step_indices: std::mem::take(&mut cur),
+                is_commit_barrier: false,
+            });
+        }
+    }
+    if !cur.is_empty() {
+        windows.push(LiveChunkWindow {
+            window_idx: windows.len(),
+            step_indices: cur,
+            is_commit_barrier: false,
+        });
+    }
+
+    let m = global_metrics();
+    let rtc_generation = m.rtc_generation.fetch_add(1, Ordering::Relaxed) + 1;
+    m.chunk_windows_executed
+        .fetch_add(windows.len() as u64, Ordering::Relaxed);
+    m.commit_barriers_enforced
+        .fetch_add(commit_barriers as u64, Ordering::Relaxed);
+    m.chunk_steps_executed
+        .fetch_add(steps.len() as u64, Ordering::Relaxed);
+
+    LiveChunkPlan {
+        windows,
+        commit_barriers,
+        rtc_generation,
+    }
+}
+
 /// Epoch-validated Real-Time Chunking (`RTC`) plan envelope.
 #[derive(Clone, Debug)]
 pub struct RtcPrefetchPlan {
@@ -620,6 +697,10 @@ pub struct ZeroGapMetrics {
     pub barge_in_preemptions: AtomicU64,
     pub modal_eaten_blocks: AtomicU64,
     pub rtc_stale_drops: AtomicU64,
+    pub chunk_windows_executed: AtomicU64,
+    pub chunk_steps_executed: AtomicU64,
+    pub commit_barriers_enforced: AtomicU64,
+    pub rtc_generation: AtomicU64,
 }
 
 impl ZeroGapMetrics {
@@ -634,6 +715,10 @@ impl ZeroGapMetrics {
             barge_in_preemptions: AtomicU64::new(0),
             modal_eaten_blocks: AtomicU64::new(0),
             rtc_stale_drops: AtomicU64::new(0),
+            chunk_windows_executed: AtomicU64::new(0),
+            chunk_steps_executed: AtomicU64::new(0),
+            commit_barriers_enforced: AtomicU64::new(0),
+            rtc_generation: AtomicU64::new(0),
         }
     }
 }
@@ -658,6 +743,10 @@ pub fn zero_gap_status_json() -> Value {
         "barge_in_preemptions": m.barge_in_preemptions.load(Ordering::Relaxed),
         "modal_eaten_blocks": m.modal_eaten_blocks.load(Ordering::Relaxed),
         "rtc_stale_drops": m.rtc_stale_drops.load(Ordering::Relaxed),
+        "chunk_windows_executed": m.chunk_windows_executed.load(Ordering::Relaxed),
+        "chunk_steps_executed": m.chunk_steps_executed.load(Ordering::Relaxed),
+        "commit_barriers_enforced": m.commit_barriers_enforced.load(Ordering::Relaxed),
+        "rtc_generation": m.rtc_generation.load(Ordering::Relaxed),
     })
 }
 
@@ -1130,5 +1219,21 @@ mod tests {
             out,
             PartialBindOutcome::PreBoundReady(_) | PartialBindOutcome::NotBindable { .. }
         ));
+
+        // Live Batch ChunkAct planner bundles safe steps and isolates committing barriers
+        let live_plan = plan_live_batch_chunks(&[
+            json!({"tool": "FileSystem", "args": {"mode": "read", "path": "/tmp/a"}}),
+            json!({"tool": "Click", "args": {"text": "Next"}}),
+            json!({"tool": "Type", "args": {"text": "hello"}}),
+            json!({"tool": "Click", "args": {"text": "Send"}}),
+            json!({"tool": "Snapshot", "args": {}}),
+        ]);
+        assert_eq!(live_plan.commit_barriers, 1);
+        assert_eq!(live_plan.windows.len(), 3);
+        assert_eq!(live_plan.windows[0].step_indices, vec![0, 1, 2]);
+        assert!(!live_plan.windows[0].is_commit_barrier);
+        assert_eq!(live_plan.windows[1].step_indices, vec![3]);
+        assert!(live_plan.windows[1].is_commit_barrier);
+        assert_eq!(live_plan.windows[2].step_indices, vec![4]);
     }
 }

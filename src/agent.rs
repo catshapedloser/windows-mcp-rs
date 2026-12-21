@@ -4056,15 +4056,23 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     let mode_str = a.get("mode").and_then(|v| v.as_str()).unwrap_or("");
     let goal_mode = mode_str.eq_ignore_ascii_case("goal");
     let parallel = a.get("parallel").and_then(|v| v.as_bool()).unwrap_or(false) || mode_str.eq_ignore_ascii_case("parallel");
+    let chunk_act_enabled = !parallel
+        && (a.get("chunk_act").and_then(|v| v.as_bool()).unwrap_or(false)
+            || mode_str.eq_ignore_ascii_case("chunk_act"));
     let bound_steps = crate::pilot::from_json::plan(steps, a)?;
     let steps = bound_steps.as_deref().unwrap_or(steps);
-    let coalesced_steps = if a.get("coalesce").and_then(|v| v.as_bool()).unwrap_or(false) {
+    let coalesced_steps = if chunk_act_enabled || a.get("coalesce").and_then(|v| v.as_bool()).unwrap_or(false) {
         let (merged, saved) = crate::pilot::batch_coalesce::coalesce_batch_json_steps(steps);
         if saved > 0 { Some(merged) } else { None }
     } else {
         None
     };
     let steps = coalesced_steps.as_deref().unwrap_or(steps);
+    let live_chunk_plan = if chunk_act_enabled {
+        Some(crate::pilot::zero_gap::plan_live_batch_chunks(steps))
+    } else {
+        None
+    };
     let preflight = crate::pilot::batch_preflight::preflight_validate_json_batch(
         st,
         steps,
@@ -5453,7 +5461,17 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
                 live_front_for_fence.as_deref(),
                 step_is_bg,
             ) {
-                lines.push(format!("[{}] FAIL {tool} (0ms): {fence_err}", idx + 1));
+                if live_chunk_plan.is_some() {
+                    crate::pilot::zero_gap::global_metrics()
+                        .rtc_stale_drops
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(mut tree) = crate::pilot::speculative_probe::global_speculative_probe().lock() {
+                        let _ = tree.pivot_and_discard_all();
+                    }
+                    lines.push(format!("[{}] FAIL {tool} (0ms): [ZERO-GAP CHUNK ABORT] {fence_err}", idx + 1));
+                } else {
+                    lines.push(format!("[{}] FAIL {tool} (0ms): {fence_err}", idx + 1));
+                }
                 failed = true;
                 if on_err == "stop" {
                     break;
@@ -5868,7 +5886,17 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     if let Some(note)=lines.iter().find(|line|line.starts_with("[STEER_INTERRUPT")) {
         return Err(format!("Batch redirected after {completed}/{effective_total_steps} steps in {total_ms}ms. {note}"));
     }
-    let mode_tag = if goal_mode { "goal" } else if auto_dag { "auto-dag" } else if parallel { "par" } else { "seq" };
+    let mode_tag = if goal_mode {
+        "goal"
+    } else if auto_dag {
+        "auto-dag"
+    } else if parallel {
+        "par"
+    } else if live_chunk_plan.is_some() {
+        "chunk-act"
+    } else {
+        "seq"
+    };
     let tid_tag = task_id.as_deref().unwrap_or("ephemeral");
     let skip_note = match (skipped_resume, skipped_idem) {
         (0, 0) => String::new(),
@@ -5890,11 +5918,22 @@ async fn run_batch_inner(st: &Arc<AppState>, a: &Value) -> Result<String, String
     } else {
         String::new()
     };
+    let chunk_tel = if let Some(ref cp) = live_chunk_plan {
+        format!(
+            " | chunk_act={}win/{}bar/rtc#{}",
+            cp.windows.len(),
+            cp.commit_barriers,
+            cp.rtc_generation
+        )
+    } else {
+        String::new()
+    };
     let timing_tel = format!(
-        "{}{}{}",
+        "{}{}{}{}",
         format_timing_telemetry(&step_times, total_ms, parallel || auto_dag),
         pushdown_tel,
-        prefetch_tel
+        prefetch_tel,
+        chunk_tel
     );
     let header = if compact {
         format!("{state_header} ({total_ms}ms{timing_tel})")
