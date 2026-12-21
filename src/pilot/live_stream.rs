@@ -364,14 +364,28 @@ impl LiveSessionConfig {
             eagerness,
             delta_tile_px: 64,
             delta_threshold: 6,
-            full_frame_tokens: 1024,
+            full_frame_tokens: 2048,
             sample_rate_hz: 16_000,
         })
     }
 
-    /// Builds the provider-specific session setup payload without exposing secrets.
+    /// Returns sanitized local-only route metadata for diagnostics/UI without
+    /// polluting wire-level cloud WebSocket setup payloads.
+    #[allow(dead_code)]
+    pub fn route_metadata(&self) -> Value {
+        self.endpoint.sanitized_for_agent()
+    }
+
+    /// Builds the strict wire-protocol session setup payload for each provider
+    /// (zero raw secrets; zero invalid top-level `"route"` keys on Gemini Live /
+    /// OpenAI Realtime wire frames).
     pub fn setup_payload(&self) -> Value {
         let silence_ms = wait_ms(self.eagerness, PhraseKind::Default);
+        let semantic_eagerness = match self.eagerness {
+            Eagerness::High => "high",
+            Eagerness::Medium => "auto",
+            Eagerness::Low => "low",
+        };
         match self.provider {
             LiveProvider::GeminiLive => json!({
                 "setup": {
@@ -380,13 +394,13 @@ impl LiveSessionConfig {
                         "responseModalities": ["TEXT", "AUDIO"]
                     },
                     "realtimeInputConfig": {
+                        "activityHandling": "START_OF_ACTIVITY_INTERRUPTS",
                         "automaticActivityDetection": {
                             "disabled": false,
                             "silenceDurationMs": silence_ms
                         }
                     }
-                },
-                "route": self.endpoint.sanitized_for_agent()
+                }
             }),
             LiveProvider::OpenAiRealtime => json!({
                 "type": "session.update",
@@ -394,12 +408,11 @@ impl LiveSessionConfig {
                     "model": self.endpoint.model_id,
                     "modalities": ["text", "audio"],
                     "turn_detection": {
-                        "type": "server_vad",
-                        "silence_duration_ms": silence_ms,
+                        "type": "semantic_vad",
+                        "eagerness": semantic_eagerness,
                         "interrupt_response": true
                     }
-                },
-                "route": self.endpoint.sanitized_for_agent()
+                }
             }),
             LiveProvider::LocalHolo4 => json!({
                 "type": "local.live_stream.setup",
@@ -413,6 +426,25 @@ impl LiveSessionConfig {
             }),
         }
     }
+}
+
+/// Builds an OpenAI Realtime `conversation.item.truncate` wire frame synced to
+/// locally played assistant audio (`audio_end_ms`) for barge-in context trimming.
+pub fn build_openai_truncate_payload(item_id: &str, audio_end_ms: u64) -> Value {
+    json!({
+        "type": "conversation.item.truncate",
+        "item_id": item_id,
+        "content_index": 0,
+        "audio_end_ms": audio_end_ms,
+    })
+}
+
+/// Result of handling an inbound provider WebSocket interrupt/control event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerInterruptAction {
+    pub flush_playback: bool,
+    pub tripped_voice_fence_epoch: Option<u64>,
+    pub outbound_frames: Vec<Value>,
 }
 
 /// Returns a safe blueprint of supported full-duplex live streaming providers
@@ -496,6 +528,9 @@ pub struct FullDuplexSession {
     partial_text: String,
     phrase_kind: PhraseKind,
     last_voice_ms: u64,
+    playback_item_id: Option<String>,
+    playback_audio_ms: u64,
+    playback_flushed_count: u64,
     delta_gate: Option<TiledDeltaGate>,
     video_cadence: super::video_cadence::AdaptiveVideoCadence,
     barge_in_guard: super::barge_in::AcousticBargeInGuard,
@@ -518,6 +553,9 @@ impl FullDuplexSession {
             partial_text: String::new(),
             phrase_kind: PhraseKind::Default,
             last_voice_ms: 0,
+            playback_item_id: None,
+            playback_audio_ms: 0,
+            playback_flushed_count: 0,
             delta_gate: None,
             video_cadence: super::video_cadence::AdaptiveVideoCadence::new(
                 full_tokens,
@@ -611,12 +649,81 @@ impl FullDuplexSession {
             self.in_flight = false;
             self.generation += 1;
             self.metrics.barge_ins += 1;
+            let _ = super::zero_gap::trip_voice_barge_in_fence("voice_barge_in");
             return StreamDirective::CancelInFlight {
                 generation: self.generation,
                 reason: "voice_barge_in",
             };
         }
         StreamDirective::Continue
+    }
+
+    /// Records locally rendered assistant TTS playback progress for OpenAI Realtime
+    /// `conversation.item.truncate(audio_end_ms)` context synchronization on barge-in.
+    pub fn on_assistant_audio_progress(&mut self, item_id: &str, played_ms: u64) {
+        self.playback_item_id = Some(item_id.to_string());
+        self.playback_audio_ms = played_ms;
+    }
+
+    pub fn playback_flushed_count(&self) -> u64 {
+        self.playback_flushed_count
+    }
+
+    /// Handles inbound provider WebSocket events:
+    /// - Gemini Live `serverContent.interrupted == true`: flushes local playback and trips
+    ///   `zero_gap::PreconditionFence` immediately (`< 10 ms` local batch abort).
+    /// - OpenAI Realtime `input_audio_buffer.speech_started`: flushes local playback, trips
+    ///   `zero_gap::PreconditionFence`, and emits `response.cancel` plus
+    ///   `conversation.item.truncate(audio_end_ms)` when an assistant audio item was playing.
+    pub fn on_server_event(&mut self, event: &Value, now_ms: u64) -> ServerInterruptAction {
+        let gemini_interrupted = event
+            .pointer("/serverContent/interrupted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if gemini_interrupted {
+            self.in_flight = false;
+            self.playback_item_id = None;
+            self.playback_audio_ms = 0;
+            self.playback_flushed_count = self.playback_flushed_count.saturating_add(1);
+            self.generation += 1;
+            self.metrics.barge_ins += 1;
+            self.last_voice_ms = now_ms;
+            let ep = super::zero_gap::trip_voice_barge_in_fence("gemini_server_content_interrupted");
+            return ServerInterruptAction {
+                flush_playback: true,
+                tripped_voice_fence_epoch: Some(ep),
+                outbound_frames: Vec::new(),
+            };
+        }
+
+        let ev_type = event.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if ev_type == "input_audio_buffer.speech_started" {
+            self.vad_active = true;
+            self.utterance_open = true;
+            self.in_flight = false;
+            self.last_voice_ms = now_ms;
+            self.playback_flushed_count = self.playback_flushed_count.saturating_add(1);
+            self.generation += 1;
+            self.metrics.barge_ins += 1;
+            let ep = super::zero_gap::trip_voice_barge_in_fence("openai_speech_started");
+            let mut outbound_frames = vec![json!({"type": "response.cancel"})];
+            if let Some(item_id) = self.playback_item_id.take() {
+                let end_ms = self.playback_audio_ms;
+                self.playback_audio_ms = 0;
+                outbound_frames.push(build_openai_truncate_payload(&item_id, end_ms));
+            }
+            return ServerInterruptAction {
+                flush_playback: true,
+                tripped_voice_fence_epoch: Some(ep),
+                outbound_frames,
+            };
+        }
+
+        ServerInterruptAction {
+            flush_playback: false,
+            tripped_voice_fence_epoch: None,
+            outbound_frames: Vec::new(),
+        }
     }
 
     pub fn on_partial_transcript(
@@ -761,6 +868,7 @@ impl FullDuplexSession {
                 self.generation += 1;
                 self.metrics.barge_ins += 1;
                 self.partial_binder.clear();
+                let _ = super::zero_gap::trip_voice_barge_in_fence("acoustic_instant_pierce");
                 StreamDirective::CancelInFlight {
                     generation: self.generation,
                     reason: "acoustic_instant_pierce",
@@ -891,6 +999,7 @@ mod tests {
         assert_eq!(s.gate_action(true), ActionGate::Allow);
         assert_eq!(s.metrics().barge_ins, 1);
         assert_eq!(s.metrics().commits, 1);
+        super::super::zero_gap::clear_voice_barge_in_fence();
     }
 
     #[test]
@@ -1079,6 +1188,7 @@ mod tests {
             }
         ));
         s.on_tts_ended(600);
+        super::super::zero_gap::clear_voice_barge_in_fence();
     }
 
     #[test]
@@ -1131,5 +1241,84 @@ mod tests {
         assert_eq!(wiped.sealed_segments, 0);
         assert_eq!(wiped.hot_turns, 0);
         assert_eq!(wiped.kv_epoch, prev_epoch + 1);
+    }
+
+    #[test]
+    fn test_v095_wire_setup_strips_invalid_route_and_handles_interrupt_and_truncate() {
+        let bps = provider_blueprints(Eagerness::High);
+        assert_eq!(bps.len(), 3);
+
+        // 1. Gemini Live setup payload: ZERO top-level "route", includes activityHandling interrupt mode.
+        let gemini = &bps[0];
+        assert!(gemini.get("route").is_none(), "Gemini Live wire setup must omit top-level route");
+        assert_eq!(
+            gemini.pointer("/setup/realtimeInputConfig/activityHandling"),
+            Some(&json!("START_OF_ACTIVITY_INTERRUPTS"))
+        );
+
+        // 2. OpenAI Realtime setup payload: ZERO top-level "route", semantic_vad + interrupt_response.
+        let openai = &bps[1];
+        assert!(openai.get("route").is_none(), "OpenAI Realtime wire setup must omit top-level route");
+        assert_eq!(openai["type"], json!("session.update"));
+        assert_eq!(
+            openai.pointer("/session/turn_detection/type"),
+            Some(&json!("semantic_vad"))
+        );
+        assert_eq!(
+            openai.pointer("/session/turn_detection/eagerness"),
+            Some(&json!("high"))
+        );
+        assert_eq!(
+            openai.pointer("/session/turn_detection/interrupt_response"),
+            Some(&json!(true))
+        );
+
+        // 3. Gemini serverContent.interrupted flushes playback & trips zero_gap PreconditionFence.
+        super::super::zero_gap::clear_voice_barge_in_fence();
+        let g_cfg = LiveSessionConfig::new(
+            LiveProvider::GeminiLive,
+            "gemini-live-2.5-flash",
+            "wss://example.invalid/live",
+            Some("GEMINI_API_KEY".into()),
+            Eagerness::Medium,
+        )
+        .unwrap();
+        let mut g_sess = FullDuplexSession::new(g_cfg);
+        g_sess.on_assistant_audio_progress("g-turn-1", 840);
+        let g_act = g_sess.on_server_event(&json!({"serverContent": {"interrupted": true}}), 1_000);
+        assert!(g_act.flush_playback);
+        assert!(g_act.tripped_voice_fence_epoch.is_some());
+        assert_eq!(g_sess.playback_flushed_count(), 1);
+        assert!(super::super::zero_gap::is_voice_barge_in_active());
+        super::super::zero_gap::clear_voice_barge_in_fence();
+
+        // 4. OpenAI speech_started flushes playback, emits response.cancel + conversation.item.truncate(audio_end_ms),
+        //    and trips zero_gap PreconditionFence.
+        let o_cfg = LiveSessionConfig::new(
+            LiveProvider::OpenAiRealtime,
+            "gpt-realtime",
+            "wss://example.invalid/realtime",
+            Some("OPENAI_API_KEY".into()),
+            Eagerness::Medium,
+        )
+        .unwrap();
+        let mut o_sess = FullDuplexSession::new(o_cfg);
+        o_sess.on_assistant_audio_progress("item_abc123", 1_420);
+        let o_act = o_sess.on_server_event(&json!({"type": "input_audio_buffer.speech_started"}), 2_000);
+        assert!(o_act.flush_playback);
+        assert!(o_act.tripped_voice_fence_epoch.is_some());
+        assert_eq!(o_act.outbound_frames.len(), 2);
+        assert_eq!(o_act.outbound_frames[0], json!({"type": "response.cancel"}));
+        assert_eq!(
+            o_act.outbound_frames[1],
+            json!({
+                "type": "conversation.item.truncate",
+                "item_id": "item_abc123",
+                "content_index": 0,
+                "audio_end_ms": 1420
+            })
+        );
+        assert!(super::super::zero_gap::is_voice_barge_in_active());
+        super::super::zero_gap::clear_voice_barge_in_fence();
     }
 }

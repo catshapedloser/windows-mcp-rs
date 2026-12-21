@@ -183,6 +183,12 @@ impl VisualGroundCache {
             None
         }
     }
+
+    pub fn clear(&mut self) -> usize {
+        let n = self.entries.len();
+        self.entries.clear();
+        n
+    }
 }
 
 fn split_tokens(s: &str) -> Vec<String> {
@@ -275,6 +281,165 @@ pub fn rerank_after_first_look(
 pub fn global_ground_cache() -> &'static Mutex<VisualGroundCache> {
     static CACHE: OnceLock<Mutex<VisualGroundCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(VisualGroundCache::new(256)))
+}
+
+/// Cryptographic SHA-256 hex digest of raw image bytes (reuses Pilot's zero-dep
+/// pure-Rust FIPS SHA-256 engine in `local_slot_pin`).
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut h = super::local_slot_pin::Sha256Hasher::new();
+    h.update(bytes);
+    h.finalize_hex().1
+}
+
+/// Fail-closed cache key for unchanged-screen live vision grounding (`Stage 5 v0.95.0`).
+/// Any single-byte pixel mutation, target prompt change, model pair swap, KV epoch
+/// advance, or focus/barge-in fence epoch bump produces a guaranteed cache miss.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ExactGroundKey {
+    pub image_sha256: String,
+    pub target_prompt: String,
+    pub pair_source_id: String,
+    pub kv_epoch: u64,
+    pub focus_epoch: u64,
+}
+
+impl ExactGroundKey {
+    pub fn from_image_bytes(
+        image_bytes: &[u8],
+        target_prompt: &str,
+        pair_source_id: &str,
+        kv_epoch: u64,
+        focus_epoch: u64,
+    ) -> Self {
+        Self {
+            image_sha256: sha256_bytes_hex(image_bytes),
+            target_prompt: target_prompt.trim().to_ascii_lowercase(),
+            pair_source_id: pair_source_id.trim().to_string(),
+            kv_epoch,
+            focus_epoch,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ExactGroundEntry {
+    reply: String,
+    last_used_seq: u64,
+}
+
+/// Bounded in-memory LRU cache for exact-frame vision grounding replies.
+/// Stores ONLY the short coordinate JSON reply (never raw image bytes) and flushes
+/// deterministically to `0` entries on `POST /ui/privacy-wipe` or model stop.
+pub struct ExactFrameGroundCache {
+    max_entries: usize,
+    seq: u64,
+    hits: u64,
+    misses: u64,
+    privacy_wipes: u64,
+    entries: HashMap<ExactGroundKey, ExactGroundEntry>,
+}
+
+impl ExactFrameGroundCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(16),
+            seq: 0,
+            hits: 0,
+            misses: 0,
+            privacy_wipes: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn lookup(&mut self, key: &ExactGroundKey) -> Option<String> {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.seq = self.seq.saturating_add(1);
+            entry.last_used_seq = self.seq;
+            self.hits = self.hits.saturating_add(1);
+            Some(entry.reply.clone())
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            None
+        }
+    }
+
+    pub fn record(&mut self, key: ExactGroundKey, reply: String) {
+        let trimmed = reply.trim();
+        if trimmed.is_empty() || key.image_sha256.is_empty() || key.target_prompt.is_empty() {
+            return;
+        }
+        self.seq = self.seq.saturating_add(1);
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used_seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(
+            key,
+            ExactGroundEntry {
+                reply: trimmed.to_string(),
+                last_used_seq: self.seq,
+            },
+        );
+    }
+
+    pub fn clear(&mut self, is_privacy_wipe: bool) -> usize {
+        let n = self.entries.len();
+        self.entries.clear();
+        if is_privacy_wipe {
+            self.privacy_wipes = self.privacy_wipes.saturating_add(1);
+        }
+        n
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn status_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "entries": self.entries.len(),
+            "hits": self.hits,
+            "misses": self.misses,
+            "privacy_wipes": self.privacy_wipes,
+        })
+    }
+}
+
+pub fn global_exact_ground_cache() -> &'static Mutex<ExactFrameGroundCache> {
+    static EXACT_CACHE: OnceLock<Mutex<ExactFrameGroundCache>> = OnceLock::new();
+    EXACT_CACHE.get_or_init(|| Mutex::new(ExactFrameGroundCache::new(128)))
+}
+
+/// Flushes BOTH the exact-frame vision grounding cache and the dHash visual cache
+/// to `0` entries (invoked by `POST /ui/privacy-wipe` and warm supervisor teardown).
+pub fn privacy_wipe_global_ground_cache() -> usize {
+    let exact_wiped = global_exact_ground_cache()
+        .lock()
+        .map(|mut c| c.clear(true))
+        .unwrap_or(0);
+    let visual_wiped = global_ground_cache()
+        .lock()
+        .map(|mut c| c.clear())
+        .unwrap_or(0);
+    exact_wiped.saturating_add(visual_wiped)
+}
+
+pub fn ground_cache_status_json() -> serde_json::Value {
+    global_exact_ground_cache()
+        .lock()
+        .map(|c| c.status_json())
+        .unwrap_or_else(|_| serde_json::json!({"entries": 0, "hits": 0, "misses": 0, "privacy_wipes": 0}))
 }
 
 #[cfg(test)]
@@ -375,5 +540,50 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn test_v095_exact_frame_ground_cache_keyed_fail_closed_and_privacy_wiped() {
+        let mut cache = ExactFrameGroundCache::new(32);
+        let img_a = b"PNG-FRAME-A-PIXELS-0001";
+        let img_b = b"PNG-FRAME-A-PIXELS-0002"; // 1-byte pixel mutation
+
+        let k1 = ExactGroundKey::from_image_bytes(img_a, "the Continue button", "v4-gs3", 1, 0);
+        assert_eq!(cache.lookup(&k1), None);
+        cache.record(k1.clone(), r#"{"x":700,"y":598}"#.to_string());
+
+        // Exact same frame + prompt (case/trim insensitive) + pair + kv_epoch + focus_epoch -> HIT
+        let k1_same =
+            ExactGroundKey::from_image_bytes(img_a, "  The Continue Button ", "v4-gs3", 1, 0);
+        assert_eq!(cache.lookup(&k1_same).as_deref(), Some(r#"{"x":700,"y":598}"#));
+
+        // 1-byte pixel diff -> fail-closed MISS
+        let k_diff_px = ExactGroundKey::from_image_bytes(img_b, "the Continue button", "v4-gs3", 1, 0);
+        assert_eq!(cache.lookup(&k_diff_px), None);
+
+        // Different target prompt -> MISS
+        let k_diff_tgt = ExactGroundKey::from_image_bytes(img_a, "the Cancel button", "v4-gs3", 1, 0);
+        assert_eq!(cache.lookup(&k_diff_tgt), None);
+
+        // Model pair swap -> MISS
+        let k_diff_pair = ExactGroundKey::from_image_bytes(img_a, "the Continue button", "v5-gs4", 1, 0);
+        assert_eq!(cache.lookup(&k_diff_pair), None);
+
+        // KV epoch advance -> MISS
+        let k_diff_kv = ExactGroundKey::from_image_bytes(img_a, "the Continue button", "v4-gs3", 2, 0);
+        assert_eq!(cache.lookup(&k_diff_kv), None);
+
+        // Focus hijack / voice barge-in epoch bump -> MISS
+        let k_diff_focus = ExactGroundKey::from_image_bytes(img_a, "the Continue button", "v4-gs3", 1, 1);
+        assert_eq!(cache.lookup(&k_diff_focus), None);
+
+        // Privacy wipe -> flushes to 0 entries and misses immediately
+        assert_eq!(cache.clear(true), 1);
+        assert_eq!(cache.len(), 0);
+        assert_eq!(cache.lookup(&k1), None);
+        let st = cache.status_json();
+        assert_eq!(st["entries"], 0);
+        assert_eq!(st["hits"], 1);
+        assert_eq!(st["privacy_wipes"], 1);
     }
 }

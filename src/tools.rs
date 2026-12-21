@@ -277,6 +277,27 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
             return json!({"content": [{"type": "text", "text": msg}], "isError": true});
         }
     }
+    // Nanosecond local voice barge-in onset fence: halt active Batch immediately (< 1 ms)
+    // before powerd/game_shield/live_view IPC or any cloud round trip.
+    if name == "Batch" && crate::pilot::zero_gap::is_voice_barge_in_active() {
+        let ep = crate::pilot::zero_gap::current_voice_barge_in_epoch();
+        let m = crate::pilot::zero_gap::global_metrics();
+        m.fence_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        m.fence_aborts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let is_chunk_act = args.get("chunk_act").and_then(|v| v.as_bool()).unwrap_or(false);
+        if is_chunk_act {
+            m.rtc_stale_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Ok(mut tree) = crate::pilot::speculative_probe::global_speculative_probe().lock() {
+            let _ = tree.pivot_and_discard_all();
+        }
+        let prefix = if is_chunk_act { "[ZERO-GAP CHUNK ABORT] " } else { "" };
+        let msg = format!(
+            "[1] FAIL Batch (0ms): {prefix}[ZERO-GAP VOICE BARGE-IN ABORT] Spoken interruption latched before Batch (voice_epoch={ep})"
+        );
+        st.control.record(name, args_sum, "voice_barge_in", 0, msg.clone(), true);
+        return json!({"content": [{"type": "text", "text": msg}], "isError": true});
+    }
     // `AF-43`: Gaming-safe fullscreen-game guard blocks foreground mouse/keyboard/focus-steal
     // while keeping silent background tools and strict background=true UI actions allowed.
     if let crate::pilot::game_shield::GameGuardVerdict::BlockedByFullscreenGame {
@@ -376,10 +397,25 @@ async fn execute_tool(st: &Arc<AppState>, name:&str, args:Value, computer:Option
     // Skip pre-action capture when guardrail or Batch step-0 Zero-Gap fence already aborts.
     let skip_begin_for_abort = guardrail_err.is_some()
         || (name == "Batch"
-            && crate::pilot::zero_gap::batch_step0_will_abort(
-                &effective_args,
-                crate::agent::current_frontmost_app_uncached_opt().as_deref(),
-            ));
+            && (crate::pilot::zero_gap::is_voice_barge_in_active()
+                || {
+                    let needs_front = effective_args.get("expected_app").is_some()
+                        || effective_args
+                            .get("steps")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.first())
+                            .and_then(|s| s.get("expected_app"))
+                            .is_some();
+                    let front = if needs_front {
+                        crate::agent::current_frontmost_app_uncached_opt()
+                    } else {
+                        None
+                    };
+                    crate::pilot::zero_gap::batch_step0_will_abort(
+                        &effective_args,
+                        front.as_deref(),
+                    )
+                }));
     #[cfg(not(target_os="macos"))]
     let acts=presentation==Presentation::Standalone && !skip_begin_for_abort && matches!(name,"Click"|"Type"|"Scroll"|"Move"|"Shortcut"|"App"|"MultiEdit"|"MultiSelect"|"Batch");
     #[cfg(not(target_os="macos"))]

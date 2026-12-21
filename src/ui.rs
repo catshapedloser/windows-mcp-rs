@@ -1815,6 +1815,9 @@ pub async fn diagnostics(
             "deploy_freshness": deploy_freshness_status,
             "speculative_probe": speculative_probe_status,
             "zero_gap": crate::pilot::zero_gap::zero_gap_status_json(),
+            "live_stream_setup_blueprints": crate::pilot::live_stream::provider_blueprints(
+                crate::pilot::eagerness::Eagerness::Medium,
+            ),
             "voice": {
                 "total_events": crate::voice::global_voice().stats().0,
                 "tier0_aborts": crate::voice::global_voice().stats().1,
@@ -1898,16 +1901,19 @@ pub(crate) fn apply_control_action(
 ) -> Option<RunState> {
     match act {
         "pause" => {
+            let _ = crate::pilot::zero_gap::trip_voice_barge_in_fence("pause");
             control.set_state(RunState::Paused);
             Some(RunState::Paused)
         }
         "resume" | "run" | "running" => {
             abort_flag.resume();
+            crate::pilot::zero_gap::clear_voice_barge_in_fence();
             control.set_state(RunState::Running);
             Some(RunState::Running)
         }
         "stop" => {
             abort_flag.trigger_abort(crate::interrupt::AbortReason::Manual);
+            let _ = crate::pilot::zero_gap::trip_voice_barge_in_fence("stop");
             control.set_state(RunState::Stopped);
             Some(RunState::Stopped)
         }
@@ -1915,6 +1921,7 @@ pub(crate) fn apply_control_action(
             let next = control.toggle_pause();
             if next == RunState::Running {
                 abort_flag.resume();
+                crate::pilot::zero_gap::clear_voice_barge_in_fence();
             }
             Some(next)
         }
@@ -2978,7 +2985,24 @@ pub async fn post_voice(
     if let Err(resp) = check_ui_auth(&st, &headers, addr, true) {
         return resp;
     }
-    let kind = crate::voice::VoiceEventKind::parse(req.kind.as_deref().unwrap_or("final"));
+    let raw_kind = req.kind.as_deref().unwrap_or("final");
+    // Direct acoustic/VAD barge-in onset fast path: trips PreconditionFence atomically (< 100 ns)
+    // so active Batch(chunk_act=true) halts locally in < 10 ms before any cloud round trip.
+    if !req.dry_run && raw_kind.eq_ignore_ascii_case("vad_onset") {
+        let ep = crate::pilot::zero_gap::trip_voice_barge_in_fence("ui_voice_vad_onset");
+        crate::interrupt::global().trigger_abort(crate::interrupt::AbortReason::Manual);
+        return (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({
+                "ok": true,
+                "action": "voice_barge_in_fence",
+                "voice_barge_in_epoch": ep,
+            })),
+        )
+            .into_response();
+    }
+    let kind = crate::voice::VoiceEventKind::parse(raw_kind);
     let text = req.text;
     let dry_run = req.dry_run;
     let conf = req.confidence;
@@ -2996,6 +3020,15 @@ pub async fn post_voice(
             conf,
             snr,
         ) {
+            match outcome.action {
+                "abort" | "pause" => {
+                    let _ = crate::pilot::zero_gap::trip_voice_barge_in_fence(outcome.action);
+                }
+                "resume" => {
+                    crate::pilot::zero_gap::clear_voice_barge_in_fence();
+                }
+                _ => {}
+            }
             #[cfg(target_os = "macos")]
             match outcome.action {
                 "abort" => st.overlay.notify_status_badge(

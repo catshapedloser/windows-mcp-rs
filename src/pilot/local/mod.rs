@@ -724,9 +724,26 @@ struct SupervisedRunner {
     mmproj_path: PathBuf,
     model_file: String,
     mmproj_file: String,
+    pair_source_id: String,
     ttl_secs: u64,
     last_used_epoch_ms: u64,
     generation: u64,
+}
+
+fn active_pair_source_id_for_cache(model_path: &Path, model_file: &str) -> String {
+    if let Some(dir) = model_path.parent() {
+        if let Ok(raw) = std::fs::read_to_string(dir.join("scorecard.json")) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(pid) = val.get("pair_source_id").and_then(|v| v.as_str()) {
+                    let t = pid.trim();
+                    if !t.is_empty() {
+                        return t.to_string();
+                    }
+                }
+            }
+        }
+    }
+    model_file.to_string()
 }
 
 #[derive(Clone, Debug)]
@@ -804,6 +821,7 @@ pub struct WarmHandle {
     pub pid: Option<u32>,
     pub model_file: String,
     pub mmproj_file: String,
+    pub pair_source_id: String,
     pub verified_sha256: bool,
     pub warm_hit: bool,
     pub verify_ms: u64,
@@ -845,6 +863,7 @@ fn spawn_idle_watchdog(sup: Arc<WarmSupervisor>, generation: u64, ttl_secs: u64)
                     if let Ok(mut p) = super::local_slot_pin::global_kv_slot_pinner().lock() {
                         p.flush_all();
                     }
+                    let _ = super::ground_cache::privacy_wipe_global_ground_cache();
                     if let Ok(mut t) = sup.telemetry.lock() {
                         t.state = "idle";
                         t.pid = None;
@@ -971,6 +990,7 @@ async fn ensure_warm_supervisor_with_epoch(
                     pid: active.pid,
                     model_file: active.model_file.clone(),
                     mmproj_file: active.mmproj_file.clone(),
+                    pair_source_id: active.pair_source_id.clone(),
                     verified_sha256,
                     warm_hit: true,
                     verify_ms,
@@ -1128,6 +1148,8 @@ async fn ensure_warm_supervisor_with_epoch(
         write_secure_file(&state_file(WARM_META_FILE), &bytes);
     }
 
+    let pair_source_id = active_pair_source_id_for_cache(&files.model, &model_file);
+
     let handle = WarmHandle {
         url: started.url.clone(),
         key: started.key.clone(),
@@ -1135,6 +1157,7 @@ async fn ensure_warm_supervisor_with_epoch(
         pid,
         model_file: model_file.clone(),
         mmproj_file: mmproj_file.clone(),
+        pair_source_id: pair_source_id.clone(),
         verified_sha256,
         warm_hit: false,
         verify_ms,
@@ -1150,6 +1173,7 @@ async fn ensure_warm_supervisor_with_epoch(
         mmproj_path: files.projector,
         model_file: model_file.clone(),
         mmproj_file: mmproj_file.clone(),
+        pair_source_id,
         ttl_secs,
         last_used_epoch_ms: now,
         generation: next_gen,
@@ -1428,6 +1452,7 @@ pub async fn stop_warm_supervisor(reason: &str) -> Value {
     if let Ok(mut p) = super::local_slot_pin::global_kv_slot_pinner().lock() {
         p.flush_all();
     }
+    let _ = super::ground_cache::privacy_wipe_global_ground_cache();
     let teardowns = if let Ok(mut t) = sup.telemetry.lock() {
         t.state = "idle";
         t.pid = None;
@@ -1480,39 +1505,48 @@ pub fn warm_supervisor_status_json() -> Value {
         "teardowns": t.teardowns,
         "last_teardown_reason": t.last_teardown_reason,
         "last_error": t.last_error,
+        "server_args": flags::SERVER_ARGS,
+        "ground_cache": super::ground_cache::ground_cache_status_json(),
     })
 }
 
 async fn run_probe_turn_on_endpoint(
     url: &str,
     key: &str,
+    pair_source_id: &str,
     prompt: Option<&str>,
     image_path: Option<&Path>,
     vision_prompt: Option<&str>,
 ) -> Result<(Value, Value), String> {
     use base64::Engine as _;
 
-    let text_prompt = prompt
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Reply with OK and nothing else.");
-    let text_body = json!({
-        "model": "local",
-        "messages": [{"role": "user", "content": text_prompt}],
-        "max_tokens": 64,
-        "temperature": 0.0,
-        "chat_template_kwargs": {"enable_thinking": false}
-    });
-    let t_text = Instant::now();
-    let text_val = ask_endpoint(url, key, &text_body).await?;
-    let text_ms = t_text.elapsed().as_millis() as u64;
-    let text_json = json!({
-        "ms": text_ms,
-        "reply": text_val.pointer("/choices/0/message/content").and_then(|v| v.as_str()).unwrap_or(""),
-        "predicted_tokens": text_val.pointer("/timings/predicted_n").and_then(|v| v.as_u64()),
-        "tok_per_sec": text_val.pointer("/timings/predicted_per_second").and_then(|v| v.as_f64()),
-        "prompt_ms": text_val.pointer("/timings/prompt_ms").and_then(|v| v.as_f64()),
-    });
+    let skip_text_for_vision_only =
+        matches!(prompt, Some(p) if p.trim().is_empty()) && image_path.is_some();
+    let text_json = if skip_text_for_vision_only {
+        json!({"skipped": true, "ms": 0})
+    } else {
+        let text_prompt = prompt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Reply with OK and nothing else.");
+        let text_body = json!({
+            "model": "local",
+            "messages": [{"role": "user", "content": text_prompt}],
+            "max_tokens": 64,
+            "temperature": 0.0,
+            "chat_template_kwargs": {"enable_thinking": false}
+        });
+        let t_text = Instant::now();
+        let text_val = ask_endpoint(url, key, &text_body).await?;
+        let text_ms = t_text.elapsed().as_millis() as u64;
+        json!({
+            "ms": text_ms,
+            "reply": text_val.pointer("/choices/0/message/content").and_then(|v| v.as_str()).unwrap_or(""),
+            "predicted_tokens": text_val.pointer("/timings/predicted_n").and_then(|v| v.as_u64()),
+            "tok_per_sec": text_val.pointer("/timings/predicted_per_second").and_then(|v| v.as_f64()),
+            "prompt_ms": text_val.pointer("/timings/prompt_ms").and_then(|v| v.as_f64()),
+        })
+    };
 
     let mut vision_json = Value::Null;
     if let Some(img_path) = image_path {
@@ -1520,40 +1554,87 @@ async fn run_probe_turn_on_endpoint(
             .map_err(|e| format!("failed to read probe image {}: {e}", img_path.display()));
         match raw {
             Ok(bytes) => {
-                let mime = match img_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .as_deref()
-                {
-                    Some("jpg" | "jpeg") => "image/jpeg",
-                    Some("webp") => "image/webp",
-                    _ => "image/png",
-                };
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                let data_url = format!("data:{mime};base64,{b64}");
                 let v_target = vision_prompt
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("the main button");
-                let vision_body = aim::question(&data_url, v_target);
+                let kv_epoch = super::local_slot_pin::global_kv_slot_pinner()
+                    .lock()
+                    .map(|p| p.kv_epoch)
+                    .unwrap_or(0);
+                let focus_epoch = super::zero_gap::current_ground_fence_epoch();
                 let t_vis = Instant::now();
-                let v_res = ask_endpoint(url, key, &vision_body).await;
-                let vision_ms = t_vis.elapsed().as_millis() as u64;
-                vision_json = match v_res {
-                    Ok(val) => json!({
+                let cache_key = super::ground_cache::ExactGroundKey::from_image_bytes(
+                    &bytes,
+                    v_target,
+                    pair_source_id,
+                    kv_epoch,
+                    focus_epoch,
+                );
+                let cached_reply = super::ground_cache::global_exact_ground_cache()
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.lookup(&cache_key));
+                if let Some(reply) = cached_reply {
+                    let vision_us = t_vis.elapsed().as_micros() as u64;
+                    let vision_ms = (vision_us as f64) / 1000.0;
+                    vision_json = json!({
                         "ok": true,
-                        "ms": vision_ms,
-                        "reply": val.pointer("/choices/0/message/content").and_then(|v| v.as_str()).unwrap_or(""),
-                        "predicted_tokens": val.pointer("/timings/predicted_n").and_then(|v| v.as_u64()),
-                        "tok_per_sec": val.pointer("/timings/predicted_per_second").and_then(|v| v.as_f64()),
-                        "prompt_ms": val.pointer("/timings/prompt_ms").and_then(|v| v.as_f64()),
-                    }),
-                    Err(e) => json!({"ok": false, "ms": vision_ms, "error": e}),
-                };
+                        "cache_hit": true,
+                        "ms": (vision_ms * 100.0).round() / 100.0,
+                        "us": vision_us,
+                        "reply": reply,
+                        "predicted_tokens": 0,
+                        "kv_epoch": kv_epoch,
+                        "focus_epoch": focus_epoch,
+                    });
+                } else {
+                    let mime = match img_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("jpg" | "jpeg") => "image/jpeg",
+                        Some("webp") => "image/webp",
+                        _ => "image/png",
+                    };
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    let data_url = format!("data:{mime};base64,{b64}");
+                    let vision_body = aim::question(&data_url, v_target);
+                    let v_res = ask_endpoint(url, key, &vision_body).await;
+                    let vision_ms = t_vis.elapsed().as_millis() as u64;
+                    vision_json = match v_res {
+                        Ok(val) => {
+                            let reply = val
+                                .pointer("/choices/0/message/content")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if !reply.trim().is_empty() {
+                                if let Ok(mut c) =
+                                    super::ground_cache::global_exact_ground_cache().lock()
+                                {
+                                    c.record(cache_key, reply.to_string());
+                                }
+                            }
+                            json!({
+                                "ok": true,
+                                "cache_hit": false,
+                                "ms": vision_ms,
+                                "reply": reply,
+                                "predicted_tokens": val.pointer("/timings/predicted_n").and_then(|v| v.as_u64()),
+                                "tok_per_sec": val.pointer("/timings/predicted_per_second").and_then(|v| v.as_f64()),
+                                "prompt_ms": val.pointer("/timings/prompt_ms").and_then(|v| v.as_f64()),
+                                "kv_epoch": kv_epoch,
+                                "focus_epoch": focus_epoch,
+                            })
+                        }
+                        Err(e) => json!({"ok": false, "cache_hit": false, "ms": vision_ms, "error": e}),
+                    };
+                }
             }
             Err(e) => {
-                vision_json = json!({"ok": false, "error": e});
+                vision_json = json!({"ok": false, "cache_hit": false, "error": e});
             }
         }
     }
@@ -1626,6 +1707,7 @@ pub async fn run_warm_ui_action(
             let (text_json, vision_json) = run_probe_turn_on_endpoint(
                 &h.url,
                 &h.key,
+                &h.pair_source_id,
                 prompt,
                 image_path,
                 vision_prompt,
@@ -1712,6 +1794,7 @@ pub async fn run_local_probe_ex(
         let turn_res = run_probe_turn_on_endpoint(
             &h.url,
             &h.key,
+            &h.pair_source_id,
             prompt,
             image_path,
             vision_prompt,
@@ -1880,5 +1963,14 @@ mod warm_supervisor_tests {
         let st = warm_supervisor_status_json();
         assert_eq!(st["state"], "idle");
         assert_eq!(st["last_teardown_reason"], "test_cancel");
+    }
+
+    #[test]
+    fn test_v095_server_args_image_max_tokens_2048() {
+        let idx = flags::SERVER_ARGS
+            .iter()
+            .position(|a| *a == "--image-max-tokens")
+            .expect("--image-max-tokens must be present in SERVER_ARGS");
+        assert_eq!(flags::SERVER_ARGS[idx + 1], "2048");
     }
 }

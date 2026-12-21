@@ -721,51 +721,74 @@ pub fn verify_model_file_before_boot(gguf_path: &Path) -> Result<bool, String> {
 /// Directory name checked under external mounted volumes for verified NVMe hot-tier mirrors.
 pub const HOT_TIER_DIR_NAME: &str = "Pilot-Models-Hot";
 
-/// Discovers an external NVMe hot-tier root directory from an optional `PILOT_LOCAL_MODEL_HOT_DIR`
-/// override or (when unset) by scanning mounted volumes under `volumes_root` for `Pilot-Models-Hot`.
+/// Discovers ALL external NVMe hot-tier root directories from an optional
+/// `PILOT_LOCAL_MODEL_HOT_DIR` override or (when unset) by scanning every mounted volume under
+/// `volumes_root` for `<vol>/Pilot-Models-Hot` and `<vol>/AI/Pilot-Models-Hot`.
 /// Explicit `"0" | "off" | "none" | "false"` disables hot-tier mirroring cleanly for matched A/B tests.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn discover_hot_tier_root_from(
+pub fn discover_hot_tier_roots_from(
     env_override: Option<&str>,
     volumes_root: Option<&Path>,
-) -> Option<PathBuf> {
+) -> Vec<PathBuf> {
     if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
         if matches!(raw.to_ascii_lowercase().as_str(), "0" | "off" | "none" | "false") {
-            return None;
+            return Vec::new();
         }
         let p = PathBuf::from(raw);
-        return p.is_dir().then_some(p);
+        return if p.is_dir() { vec![p] } else { Vec::new() };
     }
-    let vroot = volumes_root?;
-    let mut vols: Vec<PathBuf> = std::fs::read_dir(vroot)
-        .ok()?
+    let Some(vroot) = volumes_root else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(vroot) else {
+        return Vec::new();
+    };
+    let mut vols: Vec<PathBuf> = rd
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect();
     vols.sort();
+    let mut roots = Vec::new();
     for vol in vols {
         for cand in [
             vol.join(HOT_TIER_DIR_NAME),
             vol.join("AI").join(HOT_TIER_DIR_NAME),
         ] {
-            if cand.is_dir() {
-                return Some(cand);
+            if cand.is_dir() && !roots.contains(&cand) {
+                roots.push(cand);
             }
         }
     }
-    None
+    roots
 }
 
-/// Resolves the active hot-tier root directory on this machine.
+/// Discovers the first matching external NVMe hot-tier root directory (compatibility helper).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn discover_hot_tier_root() -> Option<PathBuf> {
+pub fn discover_hot_tier_root_from(
+    env_override: Option<&str>,
+    volumes_root: Option<&Path>,
+) -> Option<PathBuf> {
+    discover_hot_tier_roots_from(env_override, volumes_root)
+        .into_iter()
+        .next()
+}
+
+/// Resolves all active hot-tier root directories on this machine.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn discover_hot_tier_roots() -> Vec<PathBuf> {
     let env_val = std::env::var("PILOT_LOCAL_MODEL_HOT_DIR").ok();
     #[cfg(target_os = "macos")]
     let volumes_root = Some(Path::new("/Volumes"));
     #[cfg(not(target_os = "macos"))]
     let volumes_root: Option<&Path> = None;
-    discover_hot_tier_root_from(env_val.as_deref(), volumes_root)
+    discover_hot_tier_roots_from(env_val.as_deref(), volumes_root)
+}
+
+/// Resolves the first active hot-tier root directory on this machine.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn discover_hot_tier_root() -> Option<PathBuf> {
+    discover_hot_tier_roots().into_iter().next()
 }
 
 fn is_regular_non_symlink_file(path: &Path) -> bool {
@@ -862,14 +885,34 @@ pub fn resolve_verified_hot_tier_pair(
     fallback()
 }
 
-/// Convenience wrapper resolving the active verified hot-tier mirror for `llama-server` boot.
+/// Scans ALL provided hot-tier root directories in order until one holds a cryptographically
+/// verified non-symlink mirror pair matching the primary `scorecard.json` (`bytes` + FIPS
+/// SHA-256 + `pair_source_id` + `mmproj_source_id`). Falls back safely to `"primary"` if none match.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn resolve_verified_hot_tier_pair_across_roots(
+    primary_gguf: &Path,
+    primary_mmproj: &Path,
+    hot_roots: &[PathBuf],
+) -> (PathBuf, PathBuf, &'static str) {
+    for root in hot_roots {
+        let (gguf, mmproj, tier) =
+            resolve_verified_hot_tier_pair(primary_gguf, primary_mmproj, Some(root.as_path()));
+        if tier == "nvme_hot_mirror" {
+            return (gguf, mmproj, tier);
+        }
+    }
+    (primary_gguf.to_path_buf(), primary_mmproj.to_path_buf(), "primary")
+}
+
+/// Convenience wrapper resolving the active verified hot-tier mirror for `llama-server` boot
+/// across all mounted external volumes.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn resolve_verified_hot_tier_pair_for_boot(
     primary_gguf: &Path,
     primary_mmproj: &Path,
 ) -> (PathBuf, PathBuf, &'static str) {
-    let root = discover_hot_tier_root();
-    resolve_verified_hot_tier_pair(primary_gguf, primary_mmproj, root.as_deref())
+    let roots = discover_hot_tier_roots();
+    resolve_verified_hot_tier_pair_across_roots(primary_gguf, primary_mmproj, &roots)
 }
 
 #[cfg(test)]
@@ -1317,6 +1360,70 @@ mod tests {
         // 5) Unmounted / None hot root -> safe fallback to primary.
         let (rg4, rm4, tier4) = resolve_verified_hot_tier_pair(&p_gguf, &p_mm, None);
         assert_eq!((rg4, rm4, tier4), (p_gguf, p_mm, "primary"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_v095_multi_volume_hot_tier_scans_past_empty_or_tampered_first_volume() {
+        let base = std::env::temp_dir().join(format!(
+            "pilot_hot_tier_multi_v095_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let primary_dir = base.join("primary").join("holo-pilot-4b-v4");
+        let vols_dir = base.join("fake_volumes");
+        // Volume A sorts lexicographically FIRST and holds a tampered/wrong pair.
+        let vol_a_root = vols_dir.join("AlphaVol").join(HOT_TIER_DIR_NAME);
+        let vol_a_dir = vol_a_root.join("holo-pilot-4b-v4");
+        // Volume B sorts SECOND and holds the valid verified pair under AI/Pilot-Models-Hot.
+        let vol_b_root = vols_dir.join("BetaVol").join("AI").join(HOT_TIER_DIR_NAME);
+        let vol_b_dir = vol_b_root.join("holo-pilot-4b-v4");
+        std::fs::create_dir_all(&primary_dir).unwrap();
+        std::fs::create_dir_all(&vol_a_dir).unwrap();
+        std::fs::create_dir_all(&vol_b_dir).unwrap();
+
+        let gguf_bytes = b"holo-v4-multi-vol-weights";
+        let mm_bytes = b"mmproj-v4-multi-vol-f16";
+        let p_gguf = primary_dir.join("Holo-Pilot-4B-v4-Q4_K_M.gguf");
+        let p_mm = primary_dir.join("mmproj-Holo-Pilot-4B-v4-F16.gguf");
+        std::fs::write(&p_gguf, gguf_bytes).unwrap();
+        std::fs::write(&p_mm, mm_bytes).unwrap();
+
+        let (_, g_sha) = super::super::local_slot_pin::sha256_file(&p_gguf).unwrap();
+        let (_, m_sha) = super::super::local_slot_pin::sha256_file(&p_mm).unwrap();
+        std::fs::write(
+            primary_dir.join("scorecard.json"),
+            serde_json::json!({
+                "key": "holo-pilot-4b-v4",
+                "frozen_37_pass": 33,
+                "frozen_37_harm": 0,
+                "screenspot_2look_pct": 80.0,
+                "total_gb": 3.41,
+                "expected_gguf_bytes": gguf_bytes.len(),
+                "expected_gguf_sha256": g_sha,
+                "expected_mmproj_bytes": mm_bytes.len(),
+                "expected_mmproj_sha256": m_sha,
+                "pair_source_id": "v4-multi",
+                "mmproj_source_id": "v4-multi"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Populate Volume A with wrong/tampered bytes, Volume B with valid bytes.
+        std::fs::write(vol_a_dir.join("Holo-Pilot-4B-v4-Q4_K_M.gguf"), b"WRONG-MODEL-ON-ALPHA").unwrap();
+        std::fs::write(vol_a_dir.join("mmproj-Holo-Pilot-4B-v4-F16.gguf"), mm_bytes).unwrap();
+        let b_gguf = vol_b_dir.join("Holo-Pilot-4B-v4-Q4_K_M.gguf");
+        let b_mm = vol_b_dir.join("mmproj-Holo-Pilot-4B-v4-F16.gguf");
+        std::fs::write(&b_gguf, gguf_bytes).unwrap();
+        std::fs::write(&b_mm, mm_bytes).unwrap();
+
+        let roots = discover_hot_tier_roots_from(None, Some(&vols_dir));
+        assert_eq!(roots, vec![vol_a_root, vol_b_root]);
+
+        let (rg, rm, tier) = resolve_verified_hot_tier_pair_across_roots(&p_gguf, &p_mm, &roots);
+        assert_eq!((rg, rm, tier), (b_gguf, b_mm, "nvme_hot_mirror"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

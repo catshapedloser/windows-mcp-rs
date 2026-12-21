@@ -17,7 +17,7 @@
 #![forbid(unsafe_code)]
 
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::barge_in::{resolve_barge_in_against_slot, BargeInDirective};
 use super::batch_coalesce::{coalesce_calls, BatchStepKind, CoalescedStep, QueuedCall};
@@ -65,17 +65,20 @@ pub enum RiskClass {
     Committing,
 }
 
-/// 4-part nanosecond precondition fingerprint verified before every queued step.
+/// 5-part nanosecond precondition fingerprint verified before every queued step
+/// (includes local voice barge-in onset epoch so spoken interruption aborts in `< 10 ms`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PreconditionFence {
     pub window_epoch: u64,
     pub focus_pid: u32,
     pub dirty_tile_hash: u64,
     pub ax_label_hash: u64,
+    pub voice_barge_in_epoch: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FenceMismatch {
+    VoiceBargeIn { expected: u64, actual: u64 },
     EpochChanged { expected: u64, actual: u64 },
     FocusHijacked { expected: u32, actual: u32 },
     LabelChanged { expected: u64, actual: u64 },
@@ -85,6 +88,7 @@ pub enum FenceMismatch {
 impl FenceMismatch {
     pub fn reason_tag(&self) -> &'static str {
         match self {
+            Self::VoiceBargeIn { .. } => "voice_barge_in_local_abort",
             Self::EpochChanged { .. } => "window_epoch_changed",
             Self::FocusHijacked { .. } => "focus_hijacked_popup_or_app_switch",
             Self::LabelChanged { .. } => "target_ax_label_changed",
@@ -99,6 +103,12 @@ impl PreconditionFence {
         live: &PreconditionFence,
         require_tile_match: bool,
     ) -> Result<(), FenceMismatch> {
+        if self.voice_barge_in_epoch != live.voice_barge_in_epoch {
+            return Err(FenceMismatch::VoiceBargeIn {
+                expected: self.voice_barge_in_epoch,
+                actual: live.voice_barge_in_epoch,
+            });
+        }
         if self.window_epoch != live.window_epoch {
             return Err(FenceMismatch::EpochChanged {
                 expected: self.window_epoch,
@@ -125,6 +135,51 @@ impl PreconditionFence {
         }
         Ok(())
     }
+}
+
+static VOICE_BARGE_IN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static VOICE_BARGE_IN_EPOCH: AtomicU64 = AtomicU64::new(0);
+static GROUND_FENCE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the monotonic local voice barge-in epoch checked by `PreconditionFence`.
+pub fn current_voice_barge_in_epoch() -> u64 {
+    VOICE_BARGE_IN_EPOCH.load(Ordering::Acquire)
+}
+
+/// Returns true when local acoustic/VAD barge-in onset has tripped the zero-gap fence.
+pub fn is_voice_barge_in_active() -> bool {
+    VOICE_BARGE_IN_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Returns the monotonic ground-cache fence epoch (bumped on focus hijack, voice barge-in, or wipe).
+pub fn current_ground_fence_epoch() -> u64 {
+    GROUND_FENCE_EPOCH.load(Ordering::Acquire)
+}
+
+/// Advances the ground-cache fence epoch so cached screen coordinates fail closed immediately.
+pub fn bump_ground_fence_epoch() -> u64 {
+    GROUND_FENCE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Nanosecond atomic voice barge-in latch invoked directly on local speech onset or
+/// provider interrupt events (`serverContent.interrupted` / `input_audio_buffer.speech_started`).
+/// Immediately halts active `Batch(chunk_act=true)` steps locally in `< 10 ms` before any cloud RTT.
+pub fn trip_voice_barge_in_fence(_reason: &str) -> u64 {
+    VOICE_BARGE_IN_ACTIVE.store(true, Ordering::Release);
+    let epoch = VOICE_BARGE_IN_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = bump_ground_fence_epoch();
+    global_metrics()
+        .barge_in_preemptions
+        .fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut tree) = global_speculative_probe().lock() {
+        let _ = tree.pivot_and_discard_all();
+    }
+    epoch
+}
+
+/// Releases the local voice barge-in latch (on explicit resume or settled utterance commit).
+pub fn clear_voice_barge_in_fence() {
+    VOICE_BARGE_IN_ACTIVE.store(false, Ordering::Release);
 }
 
 /// Deterministic FNV-1a 64-bit hash (zero deps) for app names, labels, and window titles.
@@ -505,6 +560,9 @@ fn app_matches_expected(want: &str, got: &str) -> bool {
 /// (e.g. `user_intent` contradiction or `expected_app` focus hijack) skips the 500ms pre-action
 /// AX/window snapshot and lets `Batch::pre_step_batch_gate` return the exact abort in `<5ms`.
 pub fn batch_step0_will_abort(batch_args: &Value, live_frontmost_app: Option<&str>) -> bool {
+    if is_voice_barge_in_active() {
+        return true;
+    }
     if batch_args.get("parallel").and_then(|v| v.as_bool()).unwrap_or(false) {
         return false;
     }
@@ -572,6 +630,18 @@ pub fn pre_step_batch_gate(
         ExecutionLane::DynamicVisual => m.lane_dynamic_visual.fetch_add(1, Ordering::Relaxed),
     };
 
+    // 0. Nanosecond local voice barge-in onset fence (< 10 ms abort before any cloud RTT)
+    if is_voice_barge_in_active() {
+        let ep = current_voice_barge_in_epoch();
+        m.fence_aborts.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut tree) = global_speculative_probe().lock() {
+            let _ = tree.pivot_and_discard_all();
+        }
+        return Err(format!(
+            "[ZERO-GAP VOICE BARGE-IN ABORT] Spoken interruption latched before {tool} (voice_epoch={ep})"
+        ));
+    }
+
     // 1. Live guard_target contradiction check ("close without saving" vs "Save")
     if let Some(req) = user_intent.map(str::trim).filter(|s| !s.is_empty()) {
         let ctl = args
@@ -594,6 +664,7 @@ pub fn pre_step_batch_gate(
             let got_app = live_frontmost_app.map(str::trim).unwrap_or("");
             if !app_matches_expected(want_app, got_app) {
                 m.fence_aborts.fetch_add(1, Ordering::Relaxed);
+                let _ = bump_ground_fence_epoch();
                 if let Ok(mut tree) = global_speculative_probe().lock() {
                     let _ = tree.pivot_and_discard_all();
                 }
@@ -747,6 +818,10 @@ pub fn zero_gap_status_json() -> Value {
         "chunk_steps_executed": m.chunk_steps_executed.load(Ordering::Relaxed),
         "commit_barriers_enforced": m.commit_barriers_enforced.load(Ordering::Relaxed),
         "rtc_generation": m.rtc_generation.load(Ordering::Relaxed),
+        "voice_barge_in_active": is_voice_barge_in_active(),
+        "voice_barge_in_epoch": current_voice_barge_in_epoch(),
+        "ground_fence_epoch": current_ground_fence_epoch(),
+        "ground_cache": super::ground_cache::ground_cache_status_json(),
     })
 }
 
@@ -781,6 +856,7 @@ pub fn run_zero_gap_selfcheck() -> Value {
         focus_pid: 4242,
         dirty_tile_hash: fnv1a64("roi_tile_0"),
         ax_label_hash: fnv1a64("Continue"),
+        voice_barge_in_epoch: 0,
     };
     let iters: u64 = 200_000;
     let t0 = Instant::now();
@@ -799,6 +875,15 @@ pub fn run_zero_gap_selfcheck() -> Value {
     };
     let hijack_tag = fence
         .check(&hijack, true)
+        .err()
+        .map(|m| m.reason_tag())
+        .unwrap_or("missed");
+    let voice_barge_fence = PreconditionFence {
+        voice_barge_in_epoch: 1,
+        ..fence
+    };
+    let voice_barge_tag = fence
+        .check(&voice_barge_fence, true)
         .err()
         .map(|m| m.reason_tag())
         .unwrap_or("missed");
@@ -936,6 +1021,7 @@ pub fn run_zero_gap_selfcheck() -> Value {
 
     let all_ok = ok_checks == iters
         && hijack_tag == "focus_hijacked_popup_or_app_switch"
+        && voice_barge_tag == "voice_barge_in_local_abort"
         && l1.as_str() == "lane1_cli_cdp"
         && l2.as_str() == "lane2_ax_diff"
         && l3.as_str() == "lane3_dynamic_visual"
@@ -955,6 +1041,7 @@ pub fn run_zero_gap_selfcheck() -> Value {
         "fence_iters": iters,
         "fence_ns_per_check": (fence_ns_per_check * 100.0).round() / 100.0,
         "hijack_tag": hijack_tag,
+        "voice_barge_tag": voice_barge_tag,
         "lanes": [l1.as_str(), l2.as_str(), l3.as_str()],
         "chunk_windows": windows.len(),
         "commit_barrier_enforced": commit_blocked,
@@ -1082,6 +1169,7 @@ mod tests {
             focus_pid: 4242,
             dirty_tile_hash: fnv1a64("tile_a"),
             ax_label_hash: fnv1a64("Continue"),
+            voice_barge_in_epoch: 0,
         };
         assert!(f_expect.check(&f_expect, true).is_ok());
 
@@ -1094,6 +1182,17 @@ mod tests {
             Err(FenceMismatch::FocusHijacked {
                 expected: 4242,
                 actual: 9999
+            })
+        );
+        let f_voice = PreconditionFence {
+            voice_barge_in_epoch: 1,
+            ..f_expect
+        };
+        assert_eq!(
+            f_expect.check(&f_voice, true),
+            Err(FenceMismatch::VoiceBargeIn {
+                expected: 0,
+                actual: 1
             })
         );
 
@@ -1235,5 +1334,33 @@ mod tests {
         assert_eq!(live_plan.windows[1].step_indices, vec![3]);
         assert!(live_plan.windows[1].is_commit_barrier);
         assert_eq!(live_plan.windows[2].step_indices, vec![4]);
+    }
+
+    #[test]
+    fn test_v095_voice_barge_in_trips_precondition_fence_and_aborts_batch_under_10ms() {
+        clear_voice_barge_in_fence();
+        let t0 = std::time::Instant::now();
+        let before_ground = current_ground_fence_epoch();
+        let ep = trip_voice_barge_in_fence("unit_test_vad_onset");
+        assert!(ep >= 1);
+        assert!(is_voice_barge_in_active());
+        assert!(current_ground_fence_epoch() > before_ground);
+        assert!(batch_step0_will_abort(
+            &json!({"chunk_act": true, "on_error": "stop", "steps": [{"tool": "Click", "args": {"text": "Next"}}]}),
+            Some("Safari"),
+        ));
+        let err = pre_step_batch_gate(
+            "Click",
+            &json!({"text": "Next"}),
+            None,
+            Some("Safari"),
+            Some("Safari"),
+            false,
+        )
+        .unwrap_err();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        clear_voice_barge_in_fence();
+        assert!(err.contains("ZERO-GAP VOICE BARGE-IN ABORT"), "{err}");
+        assert!(elapsed_ms < 10.0, "expected <10ms local abort, got {elapsed_ms:.3}ms");
     }
 }
