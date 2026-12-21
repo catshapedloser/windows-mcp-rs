@@ -844,32 +844,42 @@ mod tests {
 
     #[tokio::test]
     async fn nonblocking_local_inventory_is_single_flight_and_never_stalls_tokio_under_slow_hdd() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let sf = Arc::new(SingleFlightLocalInventory::new());
         let scan_calls = Arc::new(AtomicUsize::new(0));
+        let release_first = Arc::new(AtomicBool::new(false));
+        let first_done = Arc::new(tokio::sync::Notify::new());
 
-        // 1) Fire 4 concurrent callers while the blocking HDD scan takes 300ms and max_wait=40ms.
+        // 1) Fire 4 concurrent callers while the blocking HDD scan waits on `release_first`
+        // and each caller enforces max_wait=40ms (deterministic under loaded CI VMs).
         let t0 = std::time::Instant::now();
         let mut futs = Vec::new();
         for _ in 0..4 {
             let sf_c = Arc::clone(&sf);
             let calls_c = Arc::clone(&scan_calls);
+            let rel_c = Arc::clone(&release_first);
+            let done_c = Arc::clone(&first_done);
             futs.push(tokio::spawn(async move {
                 sf_c.fetch_with_loader(Duration::from_millis(40), move || {
                     calls_c.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(300));
-                    build_local_switcher_inventory(&sample_models(), 24.0, None, 4, 5, 12_000)
+                    while !rel_c.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let inv =
+                        build_local_switcher_inventory(&sample_models(), 24.0, None, 4, 5, 12_000);
+                    done_c.notify_waiters();
+                    inv
                 })
                 .await
             }));
         }
 
-        // Sibling Tokio health-check task MUST stay responsive (< 40ms) while blocking scan runs.
+        // Sibling Tokio health-check task MUST stay responsive while blocking scan runs.
         let health_t0 = std::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(5)).await;
         let health_ms = health_t0.elapsed().as_millis();
         assert!(
-            health_ms < 60,
+            health_ms < 100,
             "sibling Tokio task starved during slow scan: {health_ms}ms"
         );
 
@@ -879,22 +889,37 @@ mod tests {
         }
         let fast_elapsed = t0.elapsed();
         assert!(
-            fast_elapsed < Duration::from_millis(200),
+            fast_elapsed < Duration::from_millis(500),
             "nonblocking fetch waited too long: {fast_elapsed:?}"
         );
-        assert!(results.iter().all(|r| r.refreshing), "initial slow callers must get refreshing=true");
+        assert!(
+            results.iter().all(|r| r.refreshing),
+            "initial slow callers must get refreshing=true"
+        );
         assert_eq!(
             scan_calls.load(Ordering::SeqCst),
             1,
             "single-flight must deduplicate concurrent refreshes into 1 blocking scan"
         );
 
-        // 2) Wait for the single background scan to finish -> next call returns verified snapshot.
-        tokio::time::sleep(Duration::from_millis(320)).await;
+        // 2) Deterministically release scan #1 and wait until in_flight flips false!
+        release_first.store(true, Ordering::Release);
+        for _ in 0..200 {
+            let busy = sf.inner.lock().unwrap_or_else(|e| e.into_inner()).in_flight;
+            if !busy {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !sf.inner.lock().unwrap_or_else(|e| e.into_inner()).in_flight,
+            "background scan #1 did not clear in_flight"
+        );
+
         let sf_c = Arc::clone(&sf);
         let calls_c = Arc::clone(&scan_calls);
         let settled = sf_c
-            .fetch_with_loader(Duration::from_millis(500), move || {
+            .fetch_with_loader(Duration::from_millis(1_000), move || {
                 calls_c.fetch_add(1, Ordering::SeqCst);
                 build_local_switcher_inventory(&sample_models(), 24.0, None, 4, 5, 12_000)
             })

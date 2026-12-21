@@ -316,6 +316,7 @@ fn save_persisted_sha256_cache(cache_path: &Path, cache: &PersistedSha256Cache) 
         let mut f = opts.open(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
+        drop(f);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -378,33 +379,35 @@ fn sync_cache_from_disk_if_changed(st: &mut GlobalSha256CacheState, cp: &Path) {
 /// Runs `Path::is_file()` completely OUTSIDE the cache mutex so slow/contended HDD
 /// stats can never hold the lock across disk I/O.
 pub fn prune_stale_sha256_cache_entries_at(cache_path: &Path) -> usize {
-    let keys: Vec<String> = {
+    let (removed_on_sync, keys): (usize, Vec<String>) = {
         let Ok(mut st) = global_sha256_cache().lock() else {
             return 0;
         };
+        let before_sync = st.cache.entries.len();
         sync_cache_from_disk_if_changed(&mut st, cache_path);
-        st.cache.entries.keys().cloned().collect()
+        let synced_removed = before_sync.saturating_sub(st.cache.entries.len());
+        (synced_removed, st.cache.entries.keys().cloned().collect())
     };
     if keys.is_empty() {
-        return 0;
+        return removed_on_sync;
     }
     let missing: Vec<String> = keys
         .into_iter()
         .filter(|canonical| !Path::new(canonical).is_file())
         .collect();
     if missing.is_empty() {
-        return 0;
+        return removed_on_sync;
     }
     let Ok(mut st) = global_sha256_cache().lock() else {
-        return 0;
+        return removed_on_sync;
     };
-    let mut removed = 0usize;
+    let mut removed = removed_on_sync;
     for k in missing {
         if st.cache.entries.remove(&k).is_some() {
             removed += 1;
         }
     }
-    if removed > 0 {
+    if removed > removed_on_sync {
         st.cache.version = SHA256_CACHE_VERSION;
         save_persisted_sha256_cache(cache_path, &st.cache);
         st.loaded_disk_stamp = cache_disk_stamp(cache_path);
