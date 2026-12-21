@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
@@ -352,31 +353,62 @@ fn cache_disk_stamp(path: &Path) -> Option<(u64, u128)> {
     Some((meta.len(), mtime_ns))
 }
 
+static SHA256_CACHE_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+static SHA256_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static SHA256_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn publish_sha256_cache_metrics(st: &GlobalSha256CacheState) {
+    SHA256_CACHE_ENTRIES.store(st.cache.entries.len(), Ordering::Relaxed);
+    SHA256_CACHE_HITS.store(st.hits, Ordering::Relaxed);
+    SHA256_CACHE_MISSES.store(st.misses, Ordering::Relaxed);
+}
+
 fn sync_cache_from_disk_if_changed(st: &mut GlobalSha256CacheState, cp: &Path) {
     let cur_stamp = cache_disk_stamp(cp);
     if st.loaded_path.as_deref() != Some(cp) || st.loaded_disk_stamp != cur_stamp {
         st.cache = load_persisted_sha256_cache(cp);
         st.loaded_path = Some(cp.to_path_buf());
         st.loaded_disk_stamp = cache_disk_stamp(cp);
+        publish_sha256_cache_metrics(st);
     }
 }
 
 /// Prunes entries pointing to moved/deleted GGUF paths from BOTH the in-memory
 /// cache and the on-disk `0600` cache file so RAM `entries` always matches disk.
+/// Runs `Path::is_file()` completely OUTSIDE the cache mutex so slow/contended HDD
+/// stats can never hold the lock across disk I/O.
 pub fn prune_stale_sha256_cache_entries_at(cache_path: &Path) -> usize {
+    let keys: Vec<String> = {
+        let Ok(mut st) = global_sha256_cache().lock() else {
+            return 0;
+        };
+        sync_cache_from_disk_if_changed(&mut st, cache_path);
+        st.cache.entries.keys().cloned().collect()
+    };
+    if keys.is_empty() {
+        return 0;
+    }
+    let missing: Vec<String> = keys
+        .into_iter()
+        .filter(|canonical| !Path::new(canonical).is_file())
+        .collect();
+    if missing.is_empty() {
+        return 0;
+    }
     let Ok(mut st) = global_sha256_cache().lock() else {
         return 0;
     };
-    sync_cache_from_disk_if_changed(&mut st, cache_path);
-    let before = st.cache.entries.len();
-    st.cache
-        .entries
-        .retain(|canonical, _| Path::new(canonical).is_file());
-    let removed = before.saturating_sub(st.cache.entries.len());
+    let mut removed = 0usize;
+    for k in missing {
+        if st.cache.entries.remove(&k).is_some() {
+            removed += 1;
+        }
+    }
     if removed > 0 {
         st.cache.version = SHA256_CACHE_VERSION;
         save_persisted_sha256_cache(cache_path, &st.cache);
         st.loaded_disk_stamp = cache_disk_stamp(cache_path);
+        publish_sha256_cache_metrics(&st);
     }
     removed
 }
@@ -456,9 +488,11 @@ pub fn verify_gguf_file_against_scorecard_with_cache(
                     .map(|entry| entry.full_sha256.clone());
                 if let Some(cached_sha) = cached_hit {
                     st.hits = st.hits.saturating_add(1);
+                    publish_sha256_cache_metrics(&st);
                     return (verify_gguf_provenance(card, stamp.size, &cached_sha), true);
                 }
                 st.misses = st.misses.saturating_add(1);
+                publish_sha256_cache_metrics(&st);
             }
         }
     }
@@ -493,6 +527,7 @@ pub fn verify_gguf_file_against_scorecard_with_cache(
                 );
                 save_persisted_sha256_cache(cp, &st.cache);
                 st.loaded_disk_stamp = cache_disk_stamp(cp);
+                publish_sha256_cache_metrics(&st);
             }
         }
     }
@@ -500,21 +535,24 @@ pub fn verify_gguf_file_against_scorecard_with_cache(
     (verify_gguf_provenance(card, actual_bytes, &actual_sha), false)
 }
 
+/// Lock-free / non-blocking status snapshot safe to call from Tokio HTTP handlers
+/// even while a background `spawn_blocking` refresh holds `global_sha256_cache()`.
 pub fn sha256_cache_status_json() -> Value {
-    match global_sha256_cache().lock() {
-        Ok(st) => json!({
+    if let Ok(st) = global_sha256_cache().try_lock() {
+        publish_sha256_cache_metrics(&st);
+        return json!({
             "version": SHA256_CACHE_VERSION,
             "entries": st.cache.entries.len(),
             "hits": st.hits,
             "misses": st.misses,
-        }),
-        Err(_) => json!({
-            "version": SHA256_CACHE_VERSION,
-            "entries": 0,
-            "hits": 0,
-            "misses": 0,
-        }),
+        });
     }
+    json!({
+        "version": SHA256_CACHE_VERSION,
+        "entries": SHA256_CACHE_ENTRIES.load(Ordering::Relaxed),
+        "hits": SHA256_CACHE_HITS.load(Ordering::Relaxed),
+        "misses": SHA256_CACHE_MISSES.load(Ordering::Relaxed),
+    })
 }
 
 #[cfg(test)]
@@ -1064,6 +1102,18 @@ mod tests {
         assert!(!disk_raw.contains("model_b.gguf"));
         assert_eq!(reloaded.entries.len(), 1);
         assert_eq!(sha256_cache_status_json()["entries"].as_u64(), Some(1));
+
+        // 8. Holding global_sha256_cache() mutex must NEVER block sha256_cache_status_json()
+        let _held = global_sha256_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let t0 = std::time::Instant::now();
+        let snap = sha256_cache_status_json();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(20),
+            "sha256_cache_status_json blocked while mutex was held: {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(snap["entries"].as_u64(), Some(1));
+        drop(_held);
 
         let _ = std::fs::remove_dir_all(&td);
     }
