@@ -1096,7 +1096,8 @@ mod tests {
         );
         assert!(!hit_t);
 
-        // 7. Deleting a cached file prunes it from BOTH RAM and disk cleanly
+        // 7. Deleting a cached file prunes it from BOTH RAM and disk cleanly (cross-platform)
+        let _ = verify_gguf_file_against_scorecard_with_cache(&f2, &card, Some(&cache_file), false);
         std::fs::remove_file(&f2).unwrap();
         let pruned = prune_stale_sha256_cache_entries_at(&cache_file);
         assert_eq!(pruned, 1, "prune_stale_sha256_cache_entries_at must remove moved/deleted file");
