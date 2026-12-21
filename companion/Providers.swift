@@ -187,7 +187,7 @@ import AppKit
             "billing":"auto"
         ]
         _=providers.save(.local,model:pref)
-        if models.hasVerifiedLocalModel {
+        if models.hasVerifiedLocalModel || providers.choice.provider == "local" || providers.choice.startup == .local {
             wire.send(["kind":"codex","on":true,"preference":pref])
             update("Connecting local model","On this Mac")
         } else {

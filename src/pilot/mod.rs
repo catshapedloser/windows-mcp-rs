@@ -2362,7 +2362,7 @@ impl Session {
                     t.as_str(),
                     "use local mode" | "switch to local mode"
                 ) {
-                    let has_local = !local_models::collect_live_local_inventory(None).cards.is_empty();
+                    let has_local = local_models::collect_live_local_inventory(None).cards.iter().any(|c| c.selectable);
                     if has_local {
                         self.preference.provider = "local".into();
                         self.preference.model = "holo4".into();

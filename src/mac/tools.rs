@@ -6106,5 +6106,12 @@ mod window_delta_witness_tests {
         let after_open = vec![(101u32, 0, 0, 1280, 800), (902u32, 120, 240, 320, 460)];
         assert!(super::popup_window_bounds_changed(&before, &after_open));
         assert!(!super::popup_window_bounds_changed(&before, &before));
+
+        // Same-PID popup overlay (layer > 0) must NOT trip clear_of/under_a_sibling;
+        // an ordinary overlapping sibling window (layer == 0) MUST still block.
+        assert!(!super::super::sys::blocks_as_sibling(902, 101, 101));
+        assert!(!super::super::sys::blocks_as_sibling(902, 101, 3));
+        assert!(super::super::sys::blocks_as_sibling(202, 101, 0));
+        assert!(!super::super::sys::blocks_as_sibling(101, 101, 0));
     }
 }

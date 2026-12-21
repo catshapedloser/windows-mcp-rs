@@ -215,15 +215,21 @@ pub fn front_pid() -> Option<i32> {
 
 const IGNORE_OWNERS: &[&str] = &["Window Server", "Dock", "WindowManager", "Control Center", "Notification Center", "SystemUIServer", "Spotlight"];
 
-/// Is another window of the same app lying over window `id` at this point?
-/// A click posted to the app goes to whichever is on top: an autofill list, a
-/// menu, a second window.
+/// Pure helper: another same-PID window blocks `main_id` only when it is an ordinary
+/// window (`top_layer <= 0`), NOT an open dropdown/menu popup (`top_layer > 0`).
+pub(super) fn blocks_as_sibling(top_id: u32, main_id: u32, top_layer: i64) -> bool {
+    top_id != main_id && top_layer <= 0
+}
+
+/// Is another *non-popup* window of the same app lying over window `id` at this point?
+/// Open dropdown/menu popups (`layer > 0`) are legitimate click targets and are stamped
+/// directly by `Addressed::for_target`.
 pub fn under_a_sibling(id: u32, x: i32, y: i32) -> bool {
     let all = cg_windows(true);
     let Some(owner) = all.iter().find(|w| w.id == id).map(|w| w.pid) else { return false };
     all.iter()
         .find(|w| w.pid == owner && w.alpha > 0.0 && x >= w.rect.left && x < w.rect.right && y >= w.rect.top && y < w.rect.bottom)
-        .is_some_and(|top| top.id != id)
+        .is_some_and(|top| blocks_as_sibling(top.id, id, top.layer))
 }
 
 /// Fast CoreGraphics-only on-screen window list (<0.5ms, zero AX IPC).
